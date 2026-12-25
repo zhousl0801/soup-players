@@ -251,6 +251,24 @@ textarea { resize: vertical; min-height: 76px; }
   transition: background 0.14s ease, color 0.14s ease;
 }
 .sidebar-copy-btn:hover { background: var(--surface-subtle); color: var(--text); }
+.sidebar-invite-manual {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.sidebar-invite-manual textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  overflow-wrap: anywhere;
+  resize: vertical;
+}
 .sidebar-leave-btn {
   display: inline-flex;
   align-items: center;
@@ -303,6 +321,34 @@ textarea { resize: vertical; min-height: 76px; }
   border-radius: 5px;
   padding: 1px 6px;
   flex: none;
+}
+.sidebar-member-item.is-offline .sidebar-member-name {
+  color: var(--muted);
+}
+.sidebar-offline-tag {
+  font-size: 11px;
+  color: var(--muted);
+  background: rgba(31, 30, 29, 0.05);
+  border-radius: 5px;
+  padding: 1px 5px;
+  flex: none;
+}
+.sidebar-kick-btn {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 1px 6px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.sidebar-kick-btn:hover:not(:disabled) {
+  background: var(--no-soft);
+  border-color: #e0b3ae;
+  color: var(--no);
 }
 .sidebar-member-score {
   flex: none;
@@ -444,6 +490,13 @@ textarea { resize: vertical; min-height: 76px; }
   background: var(--bg);
 }
 .home-fields input:focus { background: var(--surface); }
+.home-nickname-field { display: grid; gap: 6px; }
+.home-field-hint {
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
 .home-card-bar {
   display: flex;
   align-items: center;

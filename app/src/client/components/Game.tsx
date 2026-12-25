@@ -145,6 +145,8 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   const clueDrawerRef = useRef<HTMLElement>(null);
   const clueCloseRef = useRef<HTMLButtonElement>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
+  const prevRoundKeyRef = useRef(roundKey);
+  const prevTimelineLenRef = useRef(snapshot.timeline.length);
   const answerDirtyRef = useRef(Boolean(readLocalDraft(draftStorageKey)));
   const answerVersionRef = useRef(0);
   const pendingSubmitRef = useRef<{ text: string; commandId: string } | null>(null);
@@ -169,9 +171,24 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   }, [drawer]);
 
   useEffect(() => {
+    if (prevRoundKeyRef.current !== roundKey) {
+      prevRoundKeyRef.current = roundKey;
+      prevTimelineLenRef.current = snapshot.timeline.length;
+      return;
+    }
+    const prevLen = prevTimelineLenRef.current;
+    prevTimelineLenRef.current = snapshot.timeline.length;
+    if (snapshot.timeline.length <= prevLen) return;
+
+    const addedEvents = snapshot.timeline.slice(prevLen);
+    const hasOwnMessage = addedEvents.some(
+      (event) => (event.type === 'question' || event.type === 'discussion') && event.actorId === snapshot.meId,
+    );
+    if (!hasOwnMessage) return;
+
     const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     streamEndRef.current?.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', block: 'end' });
-  }, [snapshot.timeline.length]);
+  }, [roundKey, snapshot.meId, snapshot.timeline]);
 
   const factClues = snapshot.clues.filter((clue) => clue.kind === 'fact');
   const hypothesisClues = snapshot.clues.filter((clue) => clue.kind === 'hypothesis');

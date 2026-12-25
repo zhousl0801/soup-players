@@ -48,14 +48,6 @@ function loadPreferredColor(): ColorId {
   }
 }
 
-function loadSavedNickname(): string {
-  try {
-    return localStorage.getItem('soup:nickname') ?? '山林';
-  } catch {
-    return '山林';
-  }
-}
-
 function SidebarToggleIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -110,6 +102,72 @@ function CloseIcon() {
   );
 }
 
+function copySelection(link: string): boolean {
+  const previous = document.activeElement;
+  const field = document.createElement('textarea');
+  field.readOnly = true;
+  field.value = link;
+  field.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;font-size:16px';
+  document.body.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+  }
+}
+
+function InviteLink({ roomCode }: { roomCode: string }) {
+  const [status, setStatus] = useState<'idle' | 'pending' | 'copied' | 'manual'>('idle');
+  const button = useRef<HTMLButtonElement>(null);
+  const url = new URL(location.href);
+  url.searchParams.set('room', roomCode);
+  const link = url.toString();
+  const copied = status === 'copied';
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setStatus('idle'), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  async function copyInviteLink() {
+    if (navigator.clipboard?.writeText) {
+      setStatus('pending');
+      try {
+        await navigator.clipboard.writeText(link);
+        setStatus('copied');
+        return;
+      } catch {
+        if (!button.current) return;
+      }
+    }
+    // Keep the HTTP fallback in the original click event for user activation.
+    setStatus(copySelection(link) ? 'copied' : 'manual');
+  }
+
+  return (
+    <>
+      <button ref={button} type="button" className="sidebar-copy-btn"
+        disabled={status === 'pending'} onClick={() => void copyInviteLink()}>
+        {copied ? <CheckIcon /> : <CopyIcon />}
+        <span aria-live="polite">{copied ? '已复制邀请链接' : '复制邀请链接'}</span>
+      </button>
+      {status === 'manual' && (
+        <label className="sidebar-invite-manual">
+          请手动复制邀请链接
+          <textarea readOnly rows={3} value={link} onFocus={event => event.currentTarget.select()}
+            onClick={event => event.currentTarget.select()} />
+        </label>
+      )}
+    </>
+  );
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [connected, setConnected] = useState(socket.connected);
@@ -119,8 +177,7 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [localNickname, setLocalNickname] = useState(loadSavedNickname);
+  const [localNickname, setLocalNickname] = useState('');
   const [localColor, setLocalColor] = useState<ColorId>(loadPreferredColor);
   const [editNickname, setEditNickname] = useState('');
   const [editColor, setEditColor] = useState<ColorId>('c1');
@@ -137,17 +194,10 @@ export function App() {
   const settingsCloseRef = useRef<HTMLButtonElement>(null);
   const leaveDialogRef = useRef<HTMLDivElement>(null);
   const leaveCancelRef = useRef<HTMLButtonElement>(null);
-  const copyTimer = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
 
   const me = snapshot?.players.find((player) => player.id === snapshot.meId) ?? null;
-
-  useEffect(() => {
-    return () => {
-      if (copyTimer.current) window.clearTimeout(copyTimer.current);
-    };
-  }, []);
 
   useEffect(() => {
     if (!message) return;
@@ -231,6 +281,7 @@ export function App() {
           }
           snapshotRef.current = null;
           setSnapshot(null);
+          setLocalNickname('');
           if (socket.connected) socket.disconnect();
           setMessage(`恢复会话失败：${reason}`);
         })
@@ -247,6 +298,7 @@ export function App() {
       if (error.message === 'ACCESS_REQUIRED') {
         snapshotRef.current = null;
         setSnapshot(null);
+        setLocalNickname('');
         setMessage('访问口令缺失或已失效，请重新输入');
       }
     };
@@ -290,6 +342,7 @@ export function App() {
     if (!snapshotRef.current && socket.connected) socket.disconnect();
     snapshotRef.current = null;
     setSnapshot(null);
+    setLocalNickname('');
     setMessage('');
     setMobileMenuOpen(false);
     setSettingsOpen(false);
@@ -335,6 +388,7 @@ export function App() {
       }
       snapshotRef.current = null;
       setSnapshot(null);
+      setLocalNickname('');
       setMobileMenuOpen(false);
       setSettingsOpen(false);
       setHomeResetNonce((value) => value + 1);
@@ -362,7 +416,7 @@ export function App() {
 
   async function saveSettings(): Promise<void> {
     const trimmed = editNickname.trim();
-    if (!trimmed) {
+    if (!trimmed && snapshot) {
       setMessage('请先填写昵称');
       return;
     }
@@ -380,27 +434,14 @@ export function App() {
     if (!snapshot) {
       setLocalNickname(trimmed);
       setLocalColor(editColor);
-      localStorage.setItem('soup:nickname', trimmed);
+      if (trimmed) localStorage.setItem('soup:nickname', trimmed);
+      else localStorage.removeItem('soup:nickname');
       localStorage.setItem('soup:color', editColor);
       setSettingsOpen(false);
     }
   }
 
-  async function copyInviteLink(): Promise<void> {
-    if (!snapshot) return;
-    const url = new URL(location.href);
-    url.searchParams.set('room', snapshot.code);
-    try {
-      await navigator.clipboard.writeText(url.toString());
-      setCopied(true);
-      if (copyTimer.current) window.clearTimeout(copyTimer.current);
-      copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setMessage(`邀请链接：${url.toString()}`);
-    }
-  }
-
-  const displayName = me?.nickname ?? localNickname;
+  const displayName = me?.nickname ?? (localNickname || '未设置');
   const displayColor = me?.color ?? localColor;
   const sortedPlayers = snapshot ? snapshot.players.slice().sort((a, b) => a.seat - b.seat) : [];
   const hasPlayedStories = Boolean(snapshot?.playedStoryIds.length);
@@ -511,14 +552,7 @@ export function App() {
                   <span className="sidebar-section-title">房间</span>
                   <code className="sidebar-room-code">{snapshot.code}</code>
                 </div>
-                <button
-                  type="button"
-                  className="sidebar-copy-btn"
-                  onClick={() => void copyInviteLink()}
-                >
-                  {copied ? <CheckIcon /> : <CopyIcon />}
-                  <span>{copied ? '已复制邀请链接' : '复制邀请链接'}</span>
-                </button>
+                <InviteLink key={snapshot.code} roomCode={snapshot.code} />
               </div>
 
               <div className="sidebar-members">
@@ -528,13 +562,26 @@ export function App() {
                 </div>
                 <ul className="sidebar-member-list">
                   {sortedPlayers.map((player) => (
-                    <li className="sidebar-member-item" key={player.id}>
+                    <li className={`sidebar-member-item ${player.online ? '' : 'is-offline'}`} key={player.id}>
                       <MemberAvatar name={player.nickname} color={player.color} online={player.online} size="sm" />
                       <span className="sidebar-member-name">
                         {player.nickname}
                         {player.id === snapshot.meId && <span className="sidebar-me-tag">我</span>}
                       </span>
+                      {!player.online && <span className="sidebar-offline-tag">离线</span>}
                       {player.isHost && <span className="sidebar-host-tag">房主</span>}
+                      {snapshot.phase === 'lobby' && me?.isHost && !player.online && player.id !== snapshot.meId && (
+                        <button
+                          type="button"
+                          className="sidebar-kick-btn"
+                          disabled={busy}
+                          aria-label={`移除离线成员 ${player.nickname}`}
+                          title={`移除离线成员 ${player.nickname}`}
+                          onClick={() => void run('room:kick-offline', { playerId: player.id })}
+                        >
+                          移除
+                        </button>
+                      )}
                       {hasPlayedStories && (
                         <span className="sidebar-member-score" aria-label={`${player.nickname}房间累计积分 ${snapshot.roomScores[player.id] ?? 0} 分`}>
                           {snapshot.roomScores[player.id] ?? 0} 分

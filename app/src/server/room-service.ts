@@ -300,10 +300,15 @@ export class RoomService {
       return await this.enqueue(room.code, () => {
         assertDomain(!this.findOnlineByConnection(connectionId), 'ALREADY_IN_ROOM', '当前连接已在房间中');
         assertDomain(room.phase === 'lobby', 'GAME_STARTED', '对局已经开始，新玩家不能进入');
-        assertDomain(room.players.length < MAX_PLAYERS, 'ROOM_FULL', '房间的 8 个席位已经坐满');
-        const occupiedSeats = new Set(room.players.map((player) => player.seat));
+        const staleOffline = room.players.filter((item) => !item.online && !item.isHost && item.nickname === nickname);
+        const staleIds = new Set(staleOffline.map((item) => item.id));
+        const activePlayers = staleIds.size > 0
+          ? room.players.filter((item) => !staleIds.has(item.id))
+          : room.players;
+        assertDomain(activePlayers.length < MAX_PLAYERS, 'ROOM_FULL', '房间的 8 个席位已经坐满');
+        const occupiedSeats = new Set(activePlayers.map((player) => player.seat));
         const seat = Array.from({ length: MAX_PLAYERS }, (_, index) => index + 1).find((value) => !occupiedSeats.has(value));
-        const occupiedColors = new Set(room.players.map((player) => player.color));
+        const occupiedColors = new Set(activePlayers.map((player) => player.color));
         const preferred = PLAYER_COLORS.find((item) => item.id === preferredColor && !occupiedColors.has(item.id));
         const color = preferred ?? chooseSpacedColor(occupiedColors);
         assertDomain(seat && color, 'ROOM_FULL', '没有可用的席位或玩家颜色');
@@ -312,17 +317,35 @@ export class RoomService {
           id: randomUUID(), nickname, color: color.id, seat, isHost: false, ready: true, online: true,
           joinedAt: Date.now(), tokenHash: hashToken(token), connectionId,
         };
+        const prevPlayers = [...room.players];
+        const prevCandidates = room.candidates.map((candidate) => ({ ...candidate, nominatorIds: [...candidate.nominatorIds] }));
+        const prevVotes = { ...room.votes };
+        const prevRoomScores = { ...room.roomScores };
         const prevTimelineLength = room.timeline.length;
         const prevSeq = room.seq;
         const prevUpdatedAt = room.updatedAt;
         const prevExpiresAt = room.expiresAt;
+        if (staleIds.size > 0) {
+          room.players = activePlayers;
+          room.candidates.forEach((candidate) => {
+            candidate.nominatorIds = candidate.nominatorIds.filter((id) => !staleIds.has(id));
+          });
+          room.candidates = room.candidates.filter((candidate) => candidate.nominatorIds.length > 0);
+          for (const staleId of staleIds) {
+            delete room.votes[staleId];
+            delete room.roomScores[staleId];
+          }
+        }
         room.players.push(player);
         this.playerRooms.set(player.id, room.code);
         this.system(room, `${player.nickname} 加入了会话。`);
         try {
           this.repository.save(room);
         } catch (error) {
-          room.players = room.players.filter((item) => item.id !== player.id);
+          room.players = prevPlayers;
+          room.candidates = prevCandidates;
+          room.votes = prevVotes;
+          room.roomScores = prevRoomScores;
           this.playerRooms.delete(player.id);
           room.timeline.length = prevTimelineLength;
           room.seq = prevSeq;
@@ -330,6 +353,7 @@ export class RoomService {
           room.expiresAt = prevExpiresAt;
           throw error;
         }
+        for (const staleId of staleIds) this.playerRooms.delete(staleId);
         return { room, player, token };
       });
     } finally {
@@ -457,6 +481,26 @@ export class RoomService {
       this.repository.save(room);
       return { code, deleted: false };
     });
+  }
+
+  async removeOfflinePlayer(actorId: string, commandId: string | undefined, targetPlayerId: string): Promise<void> {
+    await this.mutate(actorId, commandId, (room) => {
+      assertDomain(room.phase === 'lobby', 'LOBBY_ONLY', '只能在选题等待阶段移除离线成员');
+      this.requireHost(room, actorId);
+      const target = room.players.find((item) => item.id === targetPlayerId);
+      assertDomain(target, 'PLAYER_NOT_FOUND', '该成员已不在房间中');
+      assertDomain(target.id !== actorId, 'CANNOT_REMOVE_SELF', '不能移除自己');
+      assertDomain(!target.online, 'PLAYER_ONLINE', '只能移除已离线的成员');
+      room.players = room.players.filter((item) => item.id !== targetPlayerId);
+      room.candidates.forEach((candidate) => {
+        candidate.nominatorIds = candidate.nominatorIds.filter((id) => id !== targetPlayerId);
+      });
+      room.candidates = room.candidates.filter((candidate) => candidate.nominatorIds.length > 0);
+      delete room.votes[targetPlayerId];
+      delete room.roomScores[targetPlayerId];
+      this.system(room, `已移除离线成员 ${target.nickname}。`);
+    });
+    this.playerRooms.delete(targetPlayerId);
   }
 
   updateIdentity(playerId: string, commandId: string | undefined, nicknameInput: string, color: ColorId): Promise<void> {

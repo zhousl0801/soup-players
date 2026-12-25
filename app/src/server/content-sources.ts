@@ -2,7 +2,7 @@ export interface ContentSource {
   label: string;
   url: string;
   accessedAt: string;
-  rightsStatus: 'internal-play-license-review-pending';
+  rightsStatus: 'internal-play-license-review-pending' | 'internal-original';
 }
 
 const HORROR: ContentSource = {
@@ -40,6 +40,12 @@ const HORROR_ADAPTED: ContentSource = {
   url: 'https://lateralthinkingpuzzles.org/zh/blog/hai-gui-tang-ti-mu-kong-bu',
   accessedAt: '2026-12-25',
   rightsStatus: 'internal-play-license-review-pending',
+};
+const ORIGINAL: ContentSource = {
+  label: '本轮对话原创黑汤（内部试玩）',
+  url: '',
+  accessedAt: '2026-12-25',
+  rightsStatus: 'internal-original',
 };
 
 /** Server-side provenance ledger; never included in public story snapshots. */
@@ -104,4 +110,14 @@ export const CONTENT_SOURCES: Record<string, ContentSource[]> = {
   'ST-AQUARIUM': [DARK_ADAPTED],
   'ST-RED-SCARF': [DARK_ADAPTED],
   'ST-EXTRA-SHADOW': [HORROR_ADAPTED],
+  'ST-PAJAMA-SKIN': [ORIGINAL],
+  'ST-BLIND-MASSAGE': [ORIGINAL],
+  'ST-MINI-FRIDGE': [ORIGINAL],
+  'ST-BACK-STITCH': [ORIGINAL],
+  'ST-HOT-SPRING': [ORIGINAL],
+  'ST-TAKEOUT-BOX': [ORIGINAL],
+  'ST-GLASS-JAR': [ORIGINAL],
+  'ST-NIGHT-MEASURE': [ORIGINAL],
+  'ST-WEDDING-TAPE': [ORIGINAL],
+  'ST-EXTRA-TEETH': [ORIGINAL],
 };

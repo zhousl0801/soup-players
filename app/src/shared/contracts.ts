@@ -298,6 +298,7 @@ export interface ClientToServerEvents {
   'room:join': (payload: JoinCommand, ack: (result: Ack<JoinResult>) => void) => void;
   'room:resume': (payload: ResumeCommand, ack: (result: Ack<JoinResult>) => void) => void;
   'room:leave': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'room:kick-offline': (payload: CommandEnvelope & { playerId: string }, ack: (result: Ack) => void) => void;
   'room:dissolve': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'room:again': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'player:identity': (payload: IdentityCommand, ack: (result: Ack) => void) => void;

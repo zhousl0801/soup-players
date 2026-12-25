@@ -321,15 +321,21 @@ export function Home({
 
         <form className="home-card" onSubmit={(event) => void handleSubmit(event)}>
           <div className="home-fields">
-            <input
-              id="nickname"
-              aria-label="昵称"
-              value={nicknameValue}
-              maxLength={20}
-              onChange={(event) => onNicknameChange(event.target.value)}
-              placeholder="输入昵称…"
-              autoComplete="nickname"
-            />
+            <div className="home-nickname-field">
+              <input
+                id="nickname"
+                aria-label="昵称"
+                aria-describedby="nickname-hint"
+                value={nicknameValue}
+                maxLength={20}
+                onChange={(event) => onNicknameChange(event.target.value)}
+                placeholder="请先输入昵称…"
+                autoComplete="off"
+              />
+              <span className="home-field-hint" id="nickname-hint">
+                {mode === 'join' ? '重名也可以加入，进入房间后可修改昵称。' : '请先填写昵称，进入房间后也可以修改。'}
+              </span>
+            </div>
             {mode === 'join' && (
               <input
                 aria-label="房间邀请码"

@@ -582,3 +582,96 @@ test('掉线成员在房间解散后重连，清理失效房间参数和恢复�
     await guestContext.close();
   }
 });
+
+test('首页昵称默认留空并提示填写，同名玩家可加入后在等待房修改昵称', async ({ browser }) => {
+  const hostContext = await browser.newContext();
+  const guestContext = await browser.newContext();
+  const host = await hostContext.newPage();
+  const guest = await guestContext.newPage();
+  try {
+    await host.addInitScript(() => localStorage.setItem('soup:nickname', '历史默认昵称'));
+    await host.goto('/');
+    await expect(host.getByLabel('昵称')).toHaveValue('');
+    await expect(host.locator('.sidebar-profile-name')).toHaveText('未设置');
+    await expect(host.locator('#nickname-hint')).toContainText('请先填写昵称');
+    await host.getByRole('button', { name: '开始会话' }).click();
+    await expect(host.getByText('请先填写昵称', { exact: true })).toBeVisible();
+
+    await fillAccess(host, '同名玩家');
+    await host.getByRole('button', { name: '开始会话' }).click();
+    await expect(host.locator('.sidebar-members')).toContainText('成员 1/8');
+
+    await guest.goto(host.url());
+    await expect(guest.getByLabel('昵称')).toHaveValue('');
+    await expect(guest.locator('#nickname-hint')).toContainText('重名也可以加入');
+    await fillAccess(guest, '同名玩家');
+    await guest.getByRole('button', { name: '加入会话', exact: true }).last().click();
+    await expect(host.locator('.sidebar-members')).toContainText('成员 2/8');
+    await expect(host.locator('.sidebar-member-item').filter({ hasText: '同名玩家' })).toHaveCount(2);
+
+    await guest.getByRole('button', { name: '个人设置' }).click();
+    await guest.locator('.settings-modal').getByLabel('昵称').fill('改名后的玩家');
+    await guest.locator('.settings-modal').getByRole('button', { name: '保存' }).click();
+    await expect(guest.locator('.sidebar-profile-name')).toHaveText('改名后的玩家');
+    await expect(host.locator('.sidebar-member-list')).toContainText('改名后的玩家');
+    await expect(host.locator('.sidebar-member-list')).toContainText('同名玩家');
+
+    await guest.getByRole('button', { name: '离开会话' }).click();
+    await expect(guest.locator('.home-greeting')).toBeVisible();
+    await expect(guest.getByLabel('昵称')).toHaveValue('');
+  } finally {
+    await hostContext.close();
+    await guestContext.close();
+  }
+});
+
+test('邀请链接优先写入剪贴板，兼容 HTTP，失败保留手动复制入口', async ({ page }) => {
+  await page.goto('/');
+  await fillAccess(page, '邀请测试');
+  await page.getByRole('button', { name: '开始会话' }).click();
+  const copy = page.locator('.sidebar-copy-btn');
+  await expect(copy).toBeVisible();
+  const link = page.url();
+  expect(new URL(link).searchParams.get('room')).toBe(await page.locator('.sidebar-room-code').innerText());
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => { document.body.dataset.written = text; } },
+    });
+  });
+  await copy.click();
+  await expect(page.locator('body')).toHaveAttribute('data-written', link);
+  await expect(copy).toHaveText('已复制邀请链接');
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    document.execCommand = command => {
+      const field = document.activeElement;
+      if (command !== 'copy' || !(field instanceof HTMLTextAreaElement)) return false;
+      document.body.dataset.selection = field.value.slice(field.selectionStart, field.selectionEnd);
+      return true;
+    };
+  });
+  await copy.click();
+  await expect(page.locator('body')).toHaveAttribute('data-selection', link);
+  await expect(copy).toHaveText('已复制邀请链接');
+  await expect(page.locator('body > textarea')).toHaveCount(0);
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError'); } },
+    });
+    document.execCommand = () => { document.body.dataset.attempted = 'yes'; return false; };
+  });
+  await copy.click();
+  await expect(page.locator('body')).toHaveAttribute('data-attempted', 'yes');
+  await expect(copy).toHaveText('复制邀请链接');
+  const manual = page.getByLabel('请手动复制邀请链接');
+  await expect(manual).toHaveValue(link);
+  await manual.click();
+  expect(await manual.evaluate((field: HTMLTextAreaElement) =>
+    field.value.slice(field.selectionStart, field.selectionEnd))).toBe(link);
+  await expect(page.locator('body > textarea')).toHaveCount(0);
+});

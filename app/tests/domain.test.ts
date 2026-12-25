@@ -61,6 +61,20 @@ test('create / join 传入可选首选颜色：空闲时生效，被占用或无
   assert.equal(guestC16.color, 'c16');
 });
 
+test('允许同名玩家加入并保留独立身份，等待房内可直接修改昵称', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 1);
+  const { room, player: host } = await service.create('同名玩家', 'same-name-host');
+  const { player: guest } = await service.join(room.code, '同名玩家', 'same-name-guest');
+
+  assert.notEqual(host.id, guest.id);
+  assert.equal(room.players.filter((player) => player.nickname === '同名玩家').length, 2);
+
+  await service.updateIdentity(guest.id, 'rename-after-join', '改名后的玩家', guest.color);
+  const snapshot = service.snapshot(room, host.id);
+  assert.equal(snapshot.players.find((player) => player.id === host.id)?.nickname, '同名玩家');
+  assert.equal(snapshot.players.find((player) => player.id === guest.id)?.nickname, '改名后的玩家');
+});
+
 test('房主可一步选题或随机开局，并保留人数与权限校验', async () => {
   const service = new RoomService(new MemoryRoomRepository(), () => 1);
   const { room, player: host, token: hostToken } = await service.create('房主', 'host-socket');
@@ -599,9 +613,9 @@ test('连续 3 次非推进回答触发卡壳自动提示，多事实 coveredFac
   assert.deepEqual(room.decisions[q4.questionId]?.coveredFactIds, ['ST-SEA.f01', 'ST-SEA.f03']);
 });
 
-test('整库 63 道题二级分类收敛为 9 个清晰分类且不含“汤”字', () => {
+test('整库 73 道题二级分类收敛为 9 个清晰分类且不含“汤”字', () => {
   const allowed = new Set(['恐怖', '悬疑', '灵异', '心理', '现实惊悚', '都市惊悚', '空间', '温情', '搞笑']);
-  assert.equal(STORIES.length, 63);
+  assert.equal(STORIES.length, 73);
   const themes = new Set(STORIES.map((story) => story.theme));
   assert.equal(themes.size, 9);
   for (const theme of themes) {
@@ -799,4 +813,39 @@ test('复核修正同步已确认线索、validAnswerCount 与 coveredFactIds', 
   const longSynced = room.clues.find((clue) => clue.sourceQuestionId === q5.questionId);
   assert.ok(longSynced && longSynced.title.length <= 120);
   assert.equal(longSynced?.title.endsWith(' → 是也不是。'), true);
+});
+
+test('大厅同名离线非房主重进自动回收旧席位，房主可手动移除任意离线成员', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('Coco', 'h-ghost', 'c1');
+  const { player: p1 } = await service.join(room.code, '晴人', 'g-ghost-1', 'c2');
+  const { player: p2 } = await service.join(room.code, '搭档', 'g-ghost-2', 'c3');
+  await service.nominate(p1.id, 'nom-p1', 'ST-SEA');
+
+  // 晴人掉线后，换设备无旧 token 重新以同名加入：旧离线席位被清理，不出现双晴人
+  await service.disconnect(p1.id, 'g-ghost-1');
+  const rejoined = await service.join(room.code, '晴人', 'g-ghost-1-new', 'c2');
+  assert.equal(room.players.filter((player) => player.nickname === '晴人').length, 1);
+  assert.equal(room.players.length, 3);
+  assert.equal(rejoined.player.color, 'c2');
+  assert.equal(room.candidates.length, 0, '旧离线席位的提名应一并清理');
+
+  // 房主移除离线成员：在线成员不可移除，非房主不可移除，离线成员可成功移除
+  await assert.rejects(
+    service.removeOfflinePlayer(host.id, 'kick-online', p2.id),
+    (error: unknown) => error instanceof DomainError && error.code === 'PLAYER_ONLINE',
+  );
+  await service.disconnect(p2.id, 'g-ghost-2');
+  await assert.rejects(
+    service.removeOfflinePlayer(rejoined.player.id, 'kick-non-host', p2.id),
+    (error: unknown) => error instanceof DomainError && error.code === 'HOST_ONLY',
+  );
+  await service.removeOfflinePlayer(host.id, 'kick-offline-ok', p2.id);
+  assert.equal(room.players.some((player) => player.id === p2.id), false);
+  assert.equal(room.players.length, 2);
+
+  // 房主离线时，他人以房主同名加入不应删除离线房主
+  await service.disconnect(host.id, 'h-ghost');
+  await service.join(room.code, 'Coco', 'impostor-conn');
+  assert.equal(room.players.some((player) => player.id === host.id && player.isHost), true);
 });

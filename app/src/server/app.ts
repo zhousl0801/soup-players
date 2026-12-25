@@ -456,6 +456,10 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
       await rooms.dissolve(socket.data.playerId, payload.commandId);
       await broadcast(socket.data.roomCode);
     });
+    register(socket, 'room:kick-offline', base.extend({ playerId: z.string().uuid() }), async (payload) => {
+      await rooms.removeOfflinePlayer(socket.data.playerId, payload.commandId, payload.playerId);
+      await broadcast(socket.data.roomCode);
+    });
     register(socket, 'room:leave', base, async (payload) => {
       const { code } = await rooms.leave(socket.data.playerId, payload.commandId, socket.id);
       socket.data.playerId = undefined;

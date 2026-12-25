@@ -14,25 +14,32 @@ const requiredNewStories = [
   'ST-ELEVATOR-WEIGHT', 'ST-NIGHT-TAPE', 'ST-DOUBLE-ECHO', 'ST-TAILOR-SIZE',
   'ST-BABY-MONITOR', 'ST-LOOP-TUNNEL', 'ST-THIRD-WINDOW', 'ST-VOICE-TEXT',
   'ST-DRY-WELL', 'ST-EXTRA-SHADOW',
+  'ST-PAJAMA-SKIN', 'ST-BLIND-MASSAGE', 'ST-MINI-FRIDGE', 'ST-BACK-STITCH',
+  'ST-HOT-SPRING', 'ST-TAKEOUT-BOX', 'ST-GLASS-JAR', 'ST-NIGHT-MEASURE',
+  'ST-WEDDING-TAPE', 'ST-EXTRA-TEETH',
 ];
 
-test('题库包含原有 3 题和新增 60 题，每道新题都有来源记录', () => {
-  assert.equal(STORIES.length, 63);
-  assert.equal(DARK_STORIES.length, 60);
+test('题库包含原有 3 题和新增 70 题，每道新题都有来源记录', () => {
+  assert.equal(STORIES.length, 73);
+  assert.equal(DARK_STORIES.length, 70);
   assert.doesNotThrow(() => validateStories(STORIES));
   for (const storyId of requiredNewStories) assert.ok(STORIES.some((story) => story.storyId === storyId), storyId);
   for (const story of DARK_STORIES) {
     const sources = CONTENT_SOURCES[story.storyId];
     assert.ok(sources?.length, `${story.storyId} 缺来源`);
     for (const source of sources) {
-      assert.match(source.url, /^https:\/\//);
-      assert.equal(source.rightsStatus, 'internal-play-license-review-pending');
+      if (source.rightsStatus === 'internal-original') {
+        assert.equal(source.url, '');
+      } else {
+        assert.match(source.url, /^https:\/\//);
+        assert.equal(source.rightsStatus, 'internal-play-license-review-pending');
+      }
     }
   }
   for (const storyId of Object.keys(CONTENT_SOURCES)) assert.ok(DARK_STORIES.some((story) => story.storyId === storyId), `多余来源 ${storyId}`);
 });
 
-test('63 道题的 rubric 均能确定性地得到满分，公开卡片不泄露汤底', () => {
+test('73 道题的 rubric 均能确定性地得到满分，公开卡片不泄露汤底', () => {
   const seaStory = STORIES.find((story) => story.storyId === 'ST-SEA');
   assert.ok(seaStory);
   assert.equal(seaStory.path.some((item) => item.includes('汤面')), false, 'ST-SEA path 不应含“汤面”');
@@ -61,16 +68,71 @@ test('63 道题的 rubric 均能确定性地得到满分，公开卡片不泄露
       assert.equal(secretField in publicCard, false, `${story.storyId}.${secretField}`);
     }
   }
-  for (const story of DARK_STORIES.slice(40)) {
+  for (const story of STORIES) {
+    assert.ok(
+      story.answer.length >= 80 && story.answer.length <= 200,
+      `${story.storyId} answer 长度应在 80~200 字之间，实际 ${story.answer.length}`,
+    );
+    assert.doesNotMatch(
+      story.answer,
+      /原故事无法确认|改编时|甚至可能|与[^，。；]{1,12}有关/,
+      `${story.storyId} answer 不应含元叙事或含糊表述：${story.answer}`,
+    );
+    if (story.storyId !== 'ST-SEA') {
+      assert.equal(story.answer.includes('汤'), false, `${story.storyId} answer 不应含“汤”字`);
+    }
+    for (const item of story.rubric) {
+      for (const key of item.keys) {
+        assert.ok(
+          [...key.trim()].length > 1,
+          `${story.storyId}.${item.id} 存在单字或过短 key：${key}`,
+        );
+      }
+    }
     const official = scoreSubmission(story, {
       event: story.answer,
       people: '',
       motive: '',
       twist: '',
     });
-    assert.equal(official.score, 100, `${story.storyId} 官方答案未达满分`);
+    assert.equal(official.score, 100, `${story.storyId} 官方答案未达满分：${official.score}`);
     assert.equal(official.coreCausal, 1, `${story.storyId} 官方答案核心因果未满`);
     assert.equal(official.reverse, 1, `${story.storyId} 官方答案核心反转未满`);
+    const noodleCopy = scoreSubmission(story, {
+      event: story.noodle,
+      people: '',
+      motive: '',
+      twist: '',
+    });
+    assert.equal(noodleCopy.coreCausal, 0, `${story.storyId} 照抄汤面不应命中核心因果`);
+    assert.equal(noodleCopy.reverse, 0, `${story.storyId} 照抄汤面不应命中核心反转`);
+    assert.equal(noodleCopy.score, 0, `${story.storyId} 照抄汤面应得 0 分，实际 ${noodleCopy.score}`);
+  }
+
+  // 真人自然作答回归样例：不照抄官方汤底也应稳定高分/满分
+  const naturalCases: Array<[string, string]> = [
+    ['ST-BALL', '邻居的狗叼走球，次日找回，还多了个玩伴'],
+    ['ST-PHONE', '手机一直在家，小偷溜进屋接了朋友电话，回来时还躲在家里'],
+    ['ST-STOPPED-CLOCK', '凶手藏尸时碰到了停了很久的钟，钟又开始走了'],
+    ['ST-EXECUTIONER-MASK', '城里只有一个刽子手，认出当年处决丈夫的面罩，朋友就是刽子手'],
+    ['ST-ELEVATOR-WEIGHT', '电梯没坏，鬼魂导致超重，从镜子里看见它们'],
+    ['ST-DOUBLE-ECHO', '小偷接了客厅旧手机，走到卧室门口拧门把手'],
+  ];
+  for (const [storyId, answer] of naturalCases) {
+    const story = STORIES.find((item) => item.storyId === storyId)!;
+    const result = scoreSubmission(story, { event: answer, people: '', motive: '', twist: '' });
+    assert.equal(result.score, 100, `${storyId} 自然作答未达满分：${result.score}`);
+  }
+
+  // 反例：遗漏或错猜核心反转（新朋友就是刽子手）不得命中 reverse 或拿到满分
+  const maskStory = STORIES.find((item) => item.storyId === 'ST-EXECUTIONER-MASK')!;
+  for (const wrongTwist of [
+    '城里只有一个刽子手，寡妇认出当年处决丈夫的面罩',
+    '城里只有一个刽子手，寡妇认出当年处决丈夫的面罩，新朋友就是面罩收藏者',
+  ]) {
+    const incompleteMask = scoreSubmission(maskStory, { event: wrongTwist, people: '', motive: '', twist: '' });
+    assert.equal(incompleteMask.reverse, 0, `遗漏或错猜核心反转不应命中 reverse：${wrongTwist}`);
+    assert.ok(incompleteMask.score < 100, `遗漏或错猜核心反转不应获得满分：${wrongTwist}`);
   }
 });
 
