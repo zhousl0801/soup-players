@@ -5,6 +5,8 @@ backups
 .env
 .env.*
 !.env.example
+secrets
+secrets/
 tests
 e2e
 playwright-report

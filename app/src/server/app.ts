@@ -6,8 +6,8 @@ import express, { type Request } from 'express';
 import { Server, type Socket } from 'socket.io';
 import { z, ZodError, type ZodType } from 'zod';
 import type { Ack, ClientToServerEvents, JoinResult, ServerToClientEvents } from '../shared/contracts.js';
-import { adjudicate } from './ai/adjudicator.js';
-import { createHostFromEnv } from './host.js';
+import { adjudicate, AdjudicationConflict } from './ai/adjudicator.js';
+import { createHostFromEnv, HostError, readSecretEnv } from './host.js';
 import { SQLiteRoomRepository } from './sqlite-repository.js';
 import { asPublicError, RoomService } from './room-service.js';
 import { DomainError } from './types.js';
@@ -48,7 +48,7 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
   const app = express();
   const httpServer = createServer(app);
   const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, { serveClient: false });
-  const accessCode = process.env.ACCESS_CODE;
+  const accessCode = readSecretEnv('ACCESS_CODE', 'ACCESS_CODE_FILE');
   const accessHash = accessCode ? createHash('sha256').update(accessCode).digest('hex') : null;
   const inflight = new Set<string>();
 
@@ -168,10 +168,22 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
         .then((result) => rooms.completeQuestion(code, questionId, result))
         .then(() => broadcast(code))
         .catch(async (error: unknown) => {
-          const codeValue = error instanceof DomainError ? error.code : 'AI_UNAVAILABLE';
-          const allowed = ['AI_TIMEOUT', 'AI_BUDGET_EXCEEDED', 'AI_INVALID_OUTPUT', 'ADJUDICATION_CONFLICT'] as const;
-          const reason = allowed.includes(codeValue as typeof allowed[number]) ? codeValue as typeof allowed[number] : 'AI_UNAVAILABLE';
-          console.warn(JSON.stringify({ level: 'warn', message: 'host question failed', code: reason }));
+          let reason: 'AI_UNAVAILABLE' | 'AI_TIMEOUT' | 'AI_BUDGET_EXCEEDED' | 'AI_INVALID_OUTPUT' | 'ADJUDICATION_CONFLICT' = 'AI_UNAVAILABLE';
+          let source: 'host' | 'adjudicator' | 'domain' | 'unexpected' = 'unexpected';
+          if (error instanceof HostError) {
+            reason = error.code;
+            source = 'host';
+          } else if (error instanceof AdjudicationConflict) {
+            reason = 'ADJUDICATION_CONFLICT';
+            source = 'adjudicator';
+          } else if (error instanceof DomainError) {
+            source = 'domain';
+            const allowed = ['AI_TIMEOUT', 'AI_BUDGET_EXCEEDED', 'AI_INVALID_OUTPUT', 'ADJUDICATION_CONFLICT'] as const;
+            if (allowed.includes(error.code as typeof allowed[number])) {
+              reason = error.code as typeof allowed[number];
+            }
+          }
+          console.warn(JSON.stringify({ level: 'warn', message: 'host question failed', code: reason, source }));
           await rooms.failQuestion(code, questionId, reason).catch(() => undefined);
           await broadcast(code);
         })
@@ -208,8 +220,8 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
         if (socket.data.playerId || socket.data.roomCode) {
           throw new DomainError('ALREADY_IN_ROOM', '当前连接已在房间中');
         }
-        const input = z.object({ nickname }).parse(payload);
-        const { room, player, token } = await rooms.create(input.nickname, socket.id);
+        const input = z.object({ nickname, color: z.string().max(8).optional() }).parse(payload);
+        const { room, player, token } = await rooms.create(input.nickname, socket.id, input.color as Parameters<RoomService['create']>[2]);
         const data = sessionResult(socket, room.code, player.id, token);
         ack({ ok: true, data });
         await broadcast(room.code);
@@ -220,8 +232,8 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
         if (socket.data.playerId || socket.data.roomCode) {
           throw new DomainError('ALREADY_IN_ROOM', '当前连接已在房间中');
         }
-        const input = z.object({ code: z.string().length(6), nickname }).parse(payload);
-        const { room, player, token } = await rooms.join(input.code, input.nickname, socket.id);
+        const input = z.object({ code: z.string().length(6), nickname, color: z.string().max(8).optional() }).parse(payload);
+        const { room, player, token } = await rooms.join(input.code, input.nickname, socket.id, input.color as Parameters<RoomService['join']>[3]);
         const data = sessionResult(socket, room.code, player.id, token);
         ack({ ok: true, data });
         await broadcast(room.code);
@@ -314,7 +326,7 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
       await rooms.addClue(socket.data.playerId, payload.commandId, payload as Parameters<RoomService['addClue']>[2]);
       await broadcast(socket.data.roomCode);
     });
-    const draft = z.object({ event: z.string().max(2200), people: z.string().max(1200), motive: z.string().max(1200), twist: z.string().max(2200) });
+    const draft = z.object({ event: z.string().max(4200), people: z.string().max(1200), motive: z.string().max(1200), twist: z.string().max(2200) });
     register(socket, 'submission:save', base.extend({ draft }), async (payload) => {
       await rooms.saveDraft(socket.data.playerId, payload.commandId, payload.draft);
       await broadcast(socket.data.roomCode);
@@ -359,6 +371,21 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
       if (!playerId || !code) return;
       void rooms.disconnect(playerId, socket.id).then(() => broadcast(code)).catch(() => undefined);
     });
+  });
+
+  app.use((req, res, next) => {
+    let decodedPath = req.path;
+    try {
+      decodedPath = decodeURIComponent(req.path);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+    if (/(^|\/)(\.env(\.|$)|\.git(\/|$)|\.?secrets?(\/|$)|data(\/|$)|backups(\/|$))/i.test(decodedPath)) {
+      res.status(404).end();
+      return;
+    }
+    next();
   });
 
   let closeVite: (() => Promise<void>) | undefined;

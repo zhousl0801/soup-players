@@ -52,19 +52,21 @@ NODE_ENV=production PORT=3000 npm start
 
 ## AI 配置
 
-不配置 `AI_API_KEY` 时，页面明确显示“规则演示主持人”，只用于开发联调。
+不配置 `AI_API_KEY_FILE` 或 `AI_API_KEY` 时，运行离线规则演示主持人，只用于开发联调。
 
-配置真实模型时使用 OpenAI 兼容的 `/chat/completions` 接口：
+配置真实模型时使用 OpenAI 兼容的 `/chat/completions` 接口（默认适配 DeepSeek `deepseek-flash`）。推荐将密钥保存在项目根目录外的 `../.secrets/ai_api_key`（权限 `600`，位于 Vite 与 Docker 构建上下文之外，且已加入 `.gitignore`），通过 `AI_API_KEY_FILE` 注入，避免明文暴露在 `docker inspect` 环境变量中：
 
 ```bash
-AI_API_KEY='由部署环境注入'
-AI_BASE_URL='https://api.openai.com/v1'
-AI_MODEL='gpt-4o-mini'
+AI_API_KEY_FILE='../.secrets/ai_api_key'
+AI_BASE_URL='https://api.deepseek.com/v1'
+AI_MODEL='deepseek-flash'
 AI_MAX_CONCURRENT=2
 AI_TOTAL_REQUEST_BUDGET=1000
-AI_TIMEOUT_MS=12000
-AI_MAX_TOKENS=300
+AI_TIMEOUT_MS=20000
+AI_MAX_TOKENS=2000
 ```
+
+> 说明：`deepseek-flash` 包含推理 token，建议 `AI_MAX_TOKENS` 保持在 `2000` 及以上，避免思考阶段耗尽额度导致结构化 JSON 输出为空。
 
 模型只负责理解问题和选择候选事实，最终回答由题库事实裁决器决定。发往外部模型的内容包括当前正式问题、锁定题目的公开汤面、事实选项和已回答公开问答，不包含题库答案、匹配关键词、自由讨论、玩家假设或私人草案。
 
@@ -72,7 +74,7 @@ AI_MAX_TOKENS=300
 
 ## Docker Compose
 
-在 `app/.env` 中设置公司共享访问口令及可选模型配置，不要把真实凭据提交到仓库。
+在 `../.secrets/ai_api_key` 放置模型 API Key（或通过 `AI_API_KEY_SECRET_FILE` 指定宿主机路径），并在 `app/.env` 中设置 `ACCESS_CODE` 等非密钥配置，不要把真实凭据提交到仓库。容器默认以 `node` 用户（UID `1000`）运行；在 Linux 宿主机上请确保宿主机密钥文件对 UID `1000` 只读可读（例如 `chown 1000:1000` + `chmod 400` 或 `640`）。
 
 ```bash
 docker compose up --build -d

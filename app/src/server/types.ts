@@ -32,6 +32,7 @@ export interface PlayerInternal extends PlayerView {
 export interface SubmissionInternal {
   status: 'draft' | 'locked' | 'skip' | 'missing';
   draft: FinalDraft;
+  submitCount?: number;
 }
 
 export interface ResultInternal {
@@ -52,6 +53,7 @@ export interface RoomInternal {
   candidates: CandidateView[];
   votes: Record<string, string>;
   lockedStory: StoryDefinition | null;
+  roundId?: string | null;
   timeline: TimelineEvent[];
   clues: ClueView[];
   submissions: Record<string, SubmissionInternal>;

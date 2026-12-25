@@ -17,6 +17,11 @@ import { useFocusTrap } from './use-focus-trap';
 
 const STALE_SESSION_CODES = new Set(['INVALID_SESSION', 'ROOM_NOT_FOUND', 'ROOM_DISSOLVED']);
 
+function loadPreferredColor(): ColorId {
+  const raw = localStorage.getItem('soup:color');
+  return PLAYER_COLORS.some((item) => item.id === raw) ? (raw as ColorId) : 'c1';
+}
+
 function SidebarToggleIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -76,12 +81,12 @@ export function App() {
   const [connected, setConnected] = useState(socket.connected);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [reduceMotion, setReduceMotion] = useState(() => localStorage.getItem('soup:reduce-motion') === 'true');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [localNickname, setLocalNickname] = useState(() => localStorage.getItem('soup:nickname') ?? '山林');
+  const [localColor, setLocalColor] = useState<ColorId>(loadPreferredColor);
   const [editNickname, setEditNickname] = useState('');
   const [editColor, setEditColor] = useState<ColorId>('c1');
   const [homeResetNonce, setHomeResetNonce] = useState(0);
@@ -100,11 +105,6 @@ export function App() {
   snapshotRef.current = snapshot;
 
   const me = snapshot?.players.find((player) => player.id === snapshot.meId) ?? null;
-
-  useEffect(() => {
-    document.documentElement.dataset.reduceMotion = String(reduceMotion);
-    localStorage.setItem('soup:reduce-motion', String(reduceMotion));
-  }, [reduceMotion]);
 
   useEffect(() => {
     return () => {
@@ -271,7 +271,7 @@ export function App() {
 
   function openSettings(): void {
     setEditNickname(me?.nickname ?? localNickname);
-    setEditColor(me?.color ?? 'c1');
+    setEditColor(me?.color ?? localColor);
     setSettingsOpen(true);
     setMobileMenuOpen(false);
   }
@@ -286,14 +286,18 @@ export function App() {
       const ok = await run('player:identity', { nickname: trimmed, color: editColor });
       if (ok) {
         setLocalNickname(trimmed);
+        setLocalColor(editColor);
         localStorage.setItem('soup:nickname', trimmed);
+        localStorage.setItem('soup:color', editColor);
         setSettingsOpen(false);
       }
       return;
     }
     if (!snapshot) {
       setLocalNickname(trimmed);
+      setLocalColor(editColor);
       localStorage.setItem('soup:nickname', trimmed);
+      localStorage.setItem('soup:color', editColor);
       setSettingsOpen(false);
     }
   }
@@ -313,9 +317,15 @@ export function App() {
   }
 
   const displayName = me?.nickname ?? localNickname;
-  const displayColor = me?.color ?? '#7C8B74';
+  const displayColor = me?.color ?? localColor;
   const sortedPlayers = snapshot ? snapshot.players.slice().sort((a, b) => a.seat - b.seat) : [];
   const inActiveRoom = Boolean(snapshot && snapshot.phase !== 'dissolved');
+  const editableSettings = !snapshot || snapshot.phase === 'lobby';
+  const hasTakenColor = Boolean(
+    snapshot?.phase === 'lobby'
+    && me
+    && PLAYER_COLORS.some((item) => snapshot.players.some((player) => player.id !== me.id && player.color === item.id)),
+  );
 
   let content = (
     <Home
@@ -323,6 +333,7 @@ export function App() {
       onError={setMessage}
       nicknameValue={localNickname}
       onNicknameChange={setLocalNickname}
+      preferredColor={localColor}
       manualJoinRef={manualJoinRef}
       autoResumeRef={resuming}
       snapshotRef={snapshotRef}
@@ -334,6 +345,7 @@ export function App() {
   if (snapshot?.phase === 'game') {
     content = (
       <Game
+        key={`${snapshot.code}:${snapshot.roundId ?? snapshot.lockedStory?.storyId ?? ''}`}
         snapshot={snapshot}
         onLeave={leaveRoom}
         onOpenSidebar={() => setMobileMenuOpen(true)}
@@ -512,66 +524,73 @@ export function App() {
             </div>
 
             <div className="settings-body">
-              {(!snapshot || snapshot.phase === 'lobby') ? (
-                <div className="settings-field">
-                  <label htmlFor="settings-nickname">昵称</label>
-                  <input
-                    id="settings-nickname"
-                    value={editNickname}
-                    maxLength={20}
-                    onChange={(event) => setEditNickname(event.target.value)}
-                    placeholder="输入昵称"
-                  />
-                </div>
-              ) : (
-                <div className="settings-field">
-                  <span className="settings-label">昵称</span>
-                  <div className="settings-readonly">{displayName}（会话进行中不可修改）</div>
-                </div>
-              )}
-
-              {snapshot?.phase === 'lobby' && me && (
-                <div className="settings-field">
-                  <span className="settings-label">头像颜色</span>
-                  <div className="swatches" aria-label="头像颜色">
-                    {PLAYER_COLORS.map((item) => {
-                      const taken = snapshot.players.some((player) => player.id !== me.id && player.color === item.id);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className={`swatch ${editColor === item.id ? 'selected' : ''}`}
-                          style={{ background: item.value }}
-                          disabled={taken}
-                          title={taken ? `${item.name}已被占用` : item.name}
-                          aria-label={item.name}
-                          onClick={() => setEditColor(item.id)}
-                        />
-                      );
-                    })}
+              <div className="settings-preview">
+                <MemberAvatar
+                  name={editableSettings ? (editNickname.trim() || displayName) : displayName}
+                  color={editableSettings ? editColor : displayColor}
+                  size="lg"
+                />
+                <div className="settings-preview-info">
+                  <div className="settings-preview-name">
+                    {editableSettings ? (editNickname.trim() || '未命名') : displayName}
                   </div>
+                  {!editableSettings && (
+                    <div className="settings-preview-sub">会话进行中不可修改</div>
+                  )}
                 </div>
-              )}
-
-              <div className="settings-toggle-row">
-                <div>
-                  <div className="settings-toggle-title">减弱动效</div>
-                  <div className="settings-toggle-desc">减少界面切换与过渡动画</div>
-                </div>
-                <button
-                  type="button"
-                  className={`toggle-pill ${reduceMotion ? 'on' : ''}`}
-                  aria-pressed={reduceMotion}
-                  onClick={() => setReduceMotion((value) => !value)}
-                >
-                  {reduceMotion ? '已减弱动效' : '减弱动效'}
-                </button>
               </div>
+
+              {editableSettings && (
+                <>
+                  <div className="settings-field">
+                    <label htmlFor="settings-nickname">昵称</label>
+                    <input
+                      id="settings-nickname"
+                      value={editNickname}
+                      maxLength={20}
+                      onChange={(event) => setEditNickname(event.target.value)}
+                      placeholder="输入昵称"
+                    />
+                  </div>
+
+                  <div className="settings-field">
+                    <div className="swatches" role="group" aria-label="头像颜色">
+                      {PLAYER_COLORS.map((item) => {
+                        const taken = Boolean(
+                          snapshot?.phase === 'lobby'
+                          && me
+                          && snapshot.players.some((player) => player.id !== me.id && player.color === item.id),
+                        );
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`swatch ${editColor === item.id ? 'selected' : ''} ${taken ? 'taken' : ''}`}
+                            style={{ backgroundColor: `${item.value}1f`, borderColor: editColor === item.id ? item.value : `${item.value}55` }}
+                            disabled={taken}
+                            aria-pressed={editColor === item.id}
+                            title={taken ? `${item.name}已被其他成员占用` : item.name}
+                            aria-label={taken ? `${item.name}（已被占用）` : item.name}
+                            onClick={() => setEditColor(item.id)}
+                          >
+                            <ClaudeMark size={18} color={item.value} label={item.name} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {hasTakenColor && (
+                      <span className="settings-hint">已被其他成员使用的颜色暂不可选</span>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="modal-footer">
-              <button type="button" className="btn ghost" onClick={() => setSettingsOpen(false)}>取消</button>
-              {(!snapshot || snapshot.phase === 'lobby') && (
+              <button type="button" className="btn ghost" onClick={() => setSettingsOpen(false)}>
+                {editableSettings ? '取消' : '关闭'}
+              </button>
+              {editableSettings && (
                 <button type="button" className="btn primary" disabled={busy} onClick={() => void saveSettings()}>保存</button>
               )}
             </div>

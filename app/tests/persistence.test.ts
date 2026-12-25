@@ -78,3 +78,58 @@ test('过期房间清理会同时移除身份映射', async (t) => {
   await assert.rejects(service.setReady(player.id, 'after-expiry', true), /还没有加入房间|不存在/);
   repository.close();
 });
+
+test('SQLite 兼容持久化 submitCount 且保持 user_version 为 1 并兼容旧记录', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'soup-submit-count-'));
+  const path = join(directory, 'room.sqlite');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  let repository = new SQLiteRoomRepository(path);
+  let service = new RoomService(repository, () => 0);
+  const { room, player: host, token: hostToken } = await service.create('房主', 'h1');
+  const { player: guest } = await service.join(room.code, '访客', 'g1');
+  await service.startGame(host.id, 'sg1', story.storyId);
+  await service.lockSubmission(host.id, 'lock-1', { event: '首次提交', people: '', motive: '', twist: '' });
+  await service.lockSubmission(host.id, 'lock-2', { event: '二次提交', people: '', motive: '', twist: '' });
+
+  // Simulate a legacy locked record written without submitCount inside draft_json
+  repository.db.prepare('UPDATE submissions SET status = ?, draft_json = ? WHERE room_code = ? AND player_id = ?')
+    .run('locked', JSON.stringify({ event: '旧版提交', people: '', motive: '', twist: '' }), room.code, guest.id);
+  assert.equal(repository.db.pragma('user_version', { simple: true }), 1);
+  repository.close();
+
+  repository = new SQLiteRoomRepository(path);
+  service = new RoomService(repository, () => 0);
+  const restored = service.getRoom(room.code)!;
+  assert.equal(restored.submissions[host.id]?.submitCount, 2);
+  assert.equal('submitCount' in restored.submissions[host.id]!.draft, false);
+  assert.equal(restored.submissions[guest.id]?.submitCount, 1);
+  assert.equal('submitCount' in restored.submissions[guest.id]!.draft, false);
+  assert.equal(repository.db.pragma('user_version', { simple: true }), 1);
+
+  await service.resume(room.code, hostToken, 'h2');
+  const snap = service.snapshot(restored, host.id);
+  assert.equal(snap.mySubmission.submitCount, 2);
+  assert.equal(snap.submissions[host.id]?.submitCount, 2);
+  assert.equal(snap.submissions[guest.id]?.submitCount, 1);
+
+  // Verify roundId persists across SQLite reload and rotates when restarting the exact same story
+  const firstRoundId = snap.roundId;
+  assert.ok(firstRoundId);
+  assert.equal('__roundId' in (restored.lockedStory ?? {}), false);
+  await service.reveal(host.id, 'rev-round');
+  await service.again(host.id, 'again-round');
+  assert.equal(service.snapshot(service.getRoom(room.code)!, host.id).roundId, null);
+  await service.join(room.code, '在线队友', 'g2-online');
+  await service.startGame(host.id, 'start-same-story', story.storyId);
+  const secondRoundId = service.snapshot(service.getRoom(room.code)!, host.id).roundId;
+  assert.ok(secondRoundId);
+  assert.notEqual(secondRoundId, firstRoundId);
+  repository.close();
+
+  repository = new SQLiteRoomRepository(path);
+  const reloadedRound = repository.get(room.code)!;
+  assert.equal(reloadedRound.roundId, secondRoundId);
+  assert.equal('__roundId' in (reloadedRound.lockedStory ?? {}), false);
+  repository.close();
+});

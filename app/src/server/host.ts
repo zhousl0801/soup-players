@@ -1,6 +1,25 @@
+import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import type { HostMode } from '../shared/contracts.js';
 import type { StoryDefinition } from './content.js';
+
+/** Read a secret from a *_FILE path (e.g. Docker secret /run/secrets/*) first, then fall back to direct env var. */
+export function readSecretEnv(envName: string, fileEnvName: string): string | undefined {
+  const filePath = process.env[fileEnvName]?.trim();
+  if (filePath) {
+    let raw: string;
+    try {
+      raw = readFileSync(filePath, 'utf8');
+    } catch {
+      throw new Error(`无法读取凭据文件 ${fileEnvName}`);
+    }
+    const value = raw.trim();
+    if (!value) throw new Error(`凭据文件 ${fileEnvName} 为空`);
+    return value;
+  }
+  const direct = process.env[envName]?.trim();
+  return direct || undefined;
+}
 
 export interface HostAnswer {
   type: 'yes' | 'no' | 'both' | 'irrelevant' | 'unknown' | 'split' | 'premise';
@@ -24,6 +43,7 @@ export interface UnderstandRequest {
   factOptions: Array<{ factId: string; type: string; statement: string; patterns: string[] }>;
   history: Array<{ questionId: string; question: string; answer: string }>;
   signal?: AbortSignal;
+  consumeRetryBudget?: () => boolean;
 }
 
 export interface HostAdapter {
@@ -67,6 +87,30 @@ export class RuleDemoHost implements HostAdapter {
   }
 }
 
+const RETRY_DELAYS_MS = [250, 500] as const;
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+
+function stripCodeFence(content: string): string {
+  const trimmed = content.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1]!.trim() : trimmed;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** OpenAI-compatible structured understander. The deterministic adjudicator remains authoritative. */
 export class OpenAICompatibleHost implements HostAdapter {
   constructor(
@@ -74,42 +118,81 @@ export class OpenAICompatibleHost implements HostAdapter {
   ) {}
 
   async understand(request: UnderstandRequest): Promise<QuestionUnderstanding> {
-    const response = await fetch(`${this.config.baseURL.replace(/\/$/, '')}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${this.config.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: this.config.model,
-        temperature: 0,
-        max_tokens: this.config.maxTokens,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: '你是问题理解器，不是主持人。只输出 JSON，不要回答海龟汤。字段：subQuestions string[], candidateFactIds string[], polarity("affirmative"|"negative"|"unclear"), compound boolean, falsePremise boolean, premises string[], uncertainty number(0..1)。candidateFactIds 只能从给定事实选项选择；不知道则为空。polarity 表示原始问题对候选事实的提问极性，不表示答案。不要增加事实，不要输出汤底。',
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              question: request.question,
-              story: request.story,
-              factOptions: request.factOptions.map(({ factId, type, statement }) => ({ factId, type, statement })),
-              publicHistory: request.history,
-            }),
-          },
-        ],
-      }),
-      signal: request.signal,
+    const body = JSON.stringify({
+      model: this.config.model,
+      temperature: 0,
+      max_tokens: this.config.maxTokens,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: '你是问题理解器，不是主持人。只输出 JSON，不要回答海龟汤。字段：subQuestions string[], candidateFactIds string[], polarity("affirmative"|"negative"|"unclear"), compound boolean, falsePremise boolean, premises string[], uncertainty number(0..1)。candidateFactIds 只能从给定事实选项选择；不知道则为空。polarity 表示原始问题对候选事实的提问极性，不表示答案。不要增加事实，不要输出汤底。简洁思考并直接输出严格 JSON。',
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            question: request.question,
+            story: request.story,
+            factOptions: request.factOptions.map(({ factId, type, statement }) => ({ factId, type, statement })),
+            publicHistory: request.history,
+          }),
+        },
+      ],
     });
-    if (!response.ok) throw new HostError('AI_UNAVAILABLE', `模型接口返回 ${response.status}`);
-    const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const tryConsumeRetry = (attempt: number): boolean => {
+      if (attempt >= RETRY_DELAYS_MS.length) return false;
+      return request.consumeRetryBudget ? request.consumeRetryBudget() : true;
+    };
+
+    let payload: { choices?: Array<{ message?: { content?: string } }> } | undefined;
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      let response: Response;
+      try {
+        response = await fetch(`${this.config.baseURL.replace(/\/$/, '')}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${this.config.apiKey}`,
+          },
+          body,
+          signal: request.signal,
+        });
+      } catch (error) {
+        const isAbort = Boolean(request.signal?.aborted) || (error instanceof Error && error.name === 'AbortError');
+        if (isAbort || !tryConsumeRetry(attempt)) throw error;
+        await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, request.signal);
+        continue;
+      }
+      if (!response.ok) {
+        if (RETRYABLE_STATUSES.has(response.status) && tryConsumeRetry(attempt)) {
+          await response.body?.cancel().catch(() => undefined);
+          await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, request.signal);
+          continue;
+        }
+        throw new HostError('AI_UNAVAILABLE', `模型接口返回 ${response.status}`);
+      }
+      let rawText: string;
+      try {
+        rawText = await response.text();
+      } catch (error) {
+        const isAbort = Boolean(request.signal?.aborted) || (error instanceof Error && error.name === 'AbortError');
+        if (isAbort || !tryConsumeRetry(attempt)) throw error;
+        await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, request.signal);
+        continue;
+      }
+      try {
+        payload = JSON.parse(rawText) as { choices?: Array<{ message?: { content?: string } }> };
+      } catch {
+        throw new HostError('AI_INVALID_OUTPUT', '模型返回的不是 JSON');
+      }
+      break;
+    }
+    if (!payload) throw new HostError('AI_UNAVAILABLE', '模型接口无响应');
     const content = payload.choices?.[0]?.message?.content;
     if (!content) throw new HostError('AI_INVALID_OUTPUT', '模型没有返回结构化内容');
     let parsed: unknown;
     try {
-      parsed = JSON.parse(content);
+      parsed = JSON.parse(stripCodeFence(content));
     } catch {
       throw new HostError('AI_INVALID_OUTPUT', '模型返回的不是 JSON');
     }
@@ -161,7 +244,15 @@ export class HostScheduler {
     this.controllers.add(controller);
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await this.adapter.understand({ ...request, signal: controller.signal });
+      return await this.adapter.understand({
+        ...request,
+        signal: controller.signal,
+        consumeRetryBudget: () => {
+          if (this.closed || this.used >= this.totalRequests) return false;
+          this.used += 1;
+          return true;
+        },
+      });
     } catch (error) {
       if (controller.signal.aborted) throw new HostError('AI_TIMEOUT', '主持人响应超时');
       if (error instanceof HostError) throw error;
@@ -186,16 +277,16 @@ export class HostScheduler {
 export function createHostFromEnv(): { scheduler: HostScheduler; mode: HostMode } {
   const maxConcurrent = Number(process.env.AI_MAX_CONCURRENT ?? 2);
   const totalRequests = Number(process.env.AI_TOTAL_REQUEST_BUDGET ?? 1000);
-  const timeoutMs = Number(process.env.AI_TIMEOUT_MS ?? 12_000);
-  const apiKey = process.env.AI_API_KEY;
+  const timeoutMs = Number(process.env.AI_TIMEOUT_MS ?? 20_000);
+  const apiKey = readSecretEnv('AI_API_KEY', 'AI_API_KEY_FILE');
   if (!apiKey) {
     return { scheduler: new HostScheduler(new RuleDemoHost(), maxConcurrent, totalRequests, timeoutMs), mode: 'demo' };
   }
   const adapter = new OpenAICompatibleHost({
     apiKey,
-    baseURL: process.env.AI_BASE_URL ?? 'https://api.openai.com/v1',
-    model: process.env.AI_MODEL ?? 'gpt-4o-mini',
-    maxTokens: Number(process.env.AI_MAX_TOKENS ?? 300),
+    baseURL: process.env.AI_BASE_URL ?? 'https://api.deepseek.com/v1',
+    model: process.env.AI_MODEL ?? 'deepseek-flash',
+    maxTokens: Number(process.env.AI_MAX_TOKENS ?? 2000),
   });
   return { scheduler: new HostScheduler(adapter, maxConcurrent, totalRequests, timeoutMs), mode: 'openai-compatible' };
 }

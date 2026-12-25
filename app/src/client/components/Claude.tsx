@@ -16,11 +16,12 @@ const CLAUDE_SPARK_PATH =
 
 interface ClaudeMarkProps {
   size?: number;
+  color?: string;
   className?: string;
   label?: string;
 }
 
-export function ClaudeMark({ size = 24, className = '', label = 'Claude' }: ClaudeMarkProps) {
+export function ClaudeMark({ size = 24, color = '#D97757', className = '', label = 'Claude' }: ClaudeMarkProps) {
   return (
     <svg
       className={`claude-mark ${className}`.trim()}
@@ -31,8 +32,8 @@ export function ClaudeMark({ size = 24, className = '', label = 'Claude' }: Clau
       aria-label={label}
       fill="none"
     >
-      <path d={CLAUDE_SPARK_PATH} fill="#D97757" />
-      <circle cx="12" cy="12" r="2.8" fill="#D97757" />
+      <path d={CLAUDE_SPARK_PATH} fill={color} />
+      <circle cx="12" cy="12" r="2.8" fill={color} />
     </svg>
   );
 }
@@ -41,16 +42,25 @@ interface MemberAvatarProps {
   name: string;
   color: string;
   online?: boolean;
-  size?: 'sm' | 'md';
+  size?: 'sm' | 'md' | 'lg';
   className?: string;
 }
 
+const AVATAR_ICON_SIZE: Record<'sm' | 'md' | 'lg', number> = {
+  sm: 16,
+  md: 21,
+  lg: 28,
+};
+
 export function MemberAvatar({ name, color, online, size = 'md', className = '' }: MemberAvatarProps) {
-  const initial = name.trim().slice(0, 1).toUpperCase() || '?';
-  const bg = color.startsWith('#') ? color : colorValue(PLAYER_COLORS, color);
+  const fg = color.startsWith('#') ? color : colorValue(PLAYER_COLORS, color);
   return (
-    <span className={`member-avatar member-avatar-${size} ${className}`.trim()} style={{ backgroundColor: bg }} aria-hidden="true">
-      <span className="member-avatar-initial">{initial}</span>
+    <span
+      className={`member-avatar member-avatar-${size} ${className}`.trim()}
+      style={{ backgroundColor: `${fg}1f`, borderColor: `${fg}47` }}
+      aria-hidden="true"
+    >
+      <ClaudeMark size={AVATAR_ICON_SIZE[size]} color={fg} label={name} />
       {typeof online === 'boolean' && (
         <span className={`member-status-dot ${online ? 'online' : 'offline'}`} />
       )}

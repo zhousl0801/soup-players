@@ -17,7 +17,7 @@ import { adjudicate, type DecisionRecord } from './ai/adjudicator.js';
 import { buildUnderstandRequest } from './ai/context.js';
 import { publicStory, STORIES, type StoryDefinition } from './content.js';
 import type { HostAnswer } from './host.js';
-import { rankRows, scoreSubmission } from './scoring.js';
+import { precisionForAttempts, rankRows, scoreSubmission } from './scoring.js';
 import {
   assertDomain,
   DomainError,
@@ -44,7 +44,7 @@ function cleanText(value: string, maxLength: number, label: string, required = t
 
 function cleanDraft(draft: FinalDraft): FinalDraft {
   return {
-    event: cleanText(draft.event, 2000, '实际经过', false),
+    event: cleanText(draft.event, 4000, '实际经过', false),
     people: cleanText(draft.people, 1000, '人物关系', false),
     motive: cleanText(draft.motive, 1000, '核心动机', false),
     twist: cleanText(draft.twist, 2000, '手法与反转', false),
@@ -215,20 +215,21 @@ export class RoomService {
     });
   }
 
-  async create(nicknameInput: string, connectionId: string): Promise<{ room: RoomInternal; player: PlayerInternal; token: string }> {
+  async create(nicknameInput: string, connectionId: string, preferredColor?: ColorId): Promise<{ room: RoomInternal; player: PlayerInternal; token: string }> {
     const nickname = cleanText(nicknameInput, 20, '昵称');
     this.assertConnectionAvailable(connectionId);
     let code = newCode();
     while (this.repository.get(code)) code = newCode();
     const token = randomBytes(24).toString('base64url');
+    const color = PLAYER_COLORS.some((item) => item.id === preferredColor) ? (preferredColor as ColorId) : 'c1';
     const player: PlayerInternal = {
-      id: randomUUID(), nickname, color: 'c1', seat: 1, isHost: true, ready: true, online: true,
+      id: randomUUID(), nickname, color, seat: 1, isHost: true, ready: true, online: true,
       joinedAt: Date.now(), tokenHash: hashToken(token), connectionId,
     };
     const now = Date.now();
     const room: RoomInternal = {
       code, phase: 'lobby', lobbyStage: 'nominate', players: [player], candidates: [], votes: {},
-      lockedStory: null, timeline: [], clues: [], submissions: {}, result: null, roomScores: {}, seq: 1,
+      lockedStory: null, roundId: null, timeline: [], clues: [], submissions: {}, result: null, roomScores: {}, seq: 1,
       questionSequence: 0, commandResults: new Map(), decisions: {}, guideStates: {}, validAnswerCount: 0,
       hintRequest: null, updatedAt: now, expiresAt: now + this.ttlMs,
     };
@@ -238,7 +239,7 @@ export class RoomService {
     return { room, player, token };
   }
 
-  async join(code: string, nicknameInput: string, connectionId: string): Promise<{ room: RoomInternal; player: PlayerInternal; token: string }> {
+  async join(code: string, nicknameInput: string, connectionId: string, preferredColor?: ColorId): Promise<{ room: RoomInternal; player: PlayerInternal; token: string }> {
     const nickname = cleanText(nicknameInput, 20, '昵称');
     this.assertConnectionAvailable(connectionId);
     const room = this.requireRoom(code);
@@ -251,7 +252,8 @@ export class RoomService {
         const occupiedSeats = new Set(room.players.map((player) => player.seat));
         const seat = Array.from({ length: MAX_PLAYERS }, (_, index) => index + 1).find((value) => !occupiedSeats.has(value));
         const occupiedColors = new Set(room.players.map((player) => player.color));
-        const color = PLAYER_COLORS.find((item) => !occupiedColors.has(item.id));
+        const preferred = PLAYER_COLORS.find((item) => item.id === preferredColor && !occupiedColors.has(item.id));
+        const color = preferred ?? PLAYER_COLORS.find((item) => !occupiedColors.has(item.id));
         assertDomain(seat && color, 'ROOM_FULL', '没有可用的席位或玩家颜色');
         const token = randomBytes(24).toString('base64url');
         const player: PlayerInternal = {
@@ -485,6 +487,7 @@ export class RoomService {
       }
       assertDomain(selected, 'STORY_UNAVAILABLE', '当前没有可用题目');
       room.lockedStory = selected;
+      room.roundId = randomUUID();
       room.phase = 'game';
       room.timeline = [];
       room.clues = [];
@@ -494,7 +497,7 @@ export class RoomService {
       room.guideStates = Object.fromEntries(selected.milestones.map((milestone) => [milestone.milestoneId, { milestoneId: milestone.milestoneId, autoPushed: false, lastAutoAnswerCount: 0 }]));
       room.validAnswerCount = 0;
       room.hintRequest = null;
-      room.submissions = Object.fromEntries(room.players.map((player) => [player.id, { status: 'draft', draft: { ...EMPTY_DRAFT } }]));
+      room.submissions = Object.fromEntries(room.players.map((player) => [player.id, { status: 'draft', draft: { ...EMPTY_DRAFT }, submitCount: 0 }]));
       this.touch(room);
     });
   }
@@ -687,12 +690,23 @@ export class RoomService {
     return this.mutate(playerId, commandId, (room) => {
       assertDomain(room.phase === 'game', 'GAME_ONLY', '当前不能提交最终还原');
       const submission = room.submissions[playerId];
-      assertDomain(submission && submission.status !== 'locked', 'SUBMISSION_LOCKED', '你的提交已经锁定');
+      assertDomain(submission, 'SUBMISSION_NOT_FOUND', '提交状态不存在');
       const draft = cleanDraft(draftInput);
-      assertDomain(draft.event && draft.people && draft.twist, 'DRAFT_INCOMPLETE', '请填写实际经过、人物关系和关键反转');
+      assertDomain(
+        [draft.event, draft.people, draft.motive, draft.twist].some(Boolean),
+        'DRAFT_INCOMPLETE',
+        '请先填写你的推理答案',
+      );
       submission.draft = draft;
       submission.status = 'locked';
-      this.system(room, `${this.requirePlayer(room, playerId).nickname} 已提交答案。`);
+      submission.submitCount = (submission.submitCount ?? 0) + 1;
+      const nickname = this.requirePlayer(room, playerId).nickname;
+      this.system(
+        room,
+        submission.submitCount === 1
+          ? `${nickname} 已提交答案。`
+          : `${nickname} 重新提交了答案（第 ${submission.submitCount} 次）。`,
+      );
     });
   }
 
@@ -721,20 +735,47 @@ export class RoomService {
       const rows: ResultRow[] = room.players.slice().sort((a, b) => a.seat - b.seat).map((player) => {
         const submission = room.submissions[player.id];
         assertDomain(submission, 'SUBMISSION_NOT_FOUND', '提交状态不完整');
-        const score = submission.status === 'locked'
-          ? scoreSubmission(story, submission.draft)
-          : { score: 0, coreCausal: 0, reverse: 0, items: story.rubric.map((item) => ({ ...item, matched: false })) };
+        if (submission.status === 'locked') {
+          const base = scoreSubmission(story, submission.draft);
+          const contentScore = base.score;
+          const submitCount = Math.max(1, submission.submitCount ?? 1);
+          const precisionScore = precisionForAttempts(submitCount);
+          const finalScore = contentScore > 0 ? Math.round(contentScore * (precisionScore / 100)) : 0;
+          return {
+            playerId: player.id,
+            status: submission.status,
+            draft: { ...submission.draft },
+            score: finalScore,
+            contentScore,
+            precisionScore,
+            submitCount,
+            coreCausal: base.coreCausal,
+            reverse: base.reverse,
+            eligible: contentScore > 0,
+            items: base.items.map((item) => ({ id: item.id, kind: item.kind, core: item.core, reverse: item.reverse, weight: item.weight, matched: item.matched })),
+          };
+        }
         return {
-          playerId: player.id, status: submission.status,
-          draft: submission.status === 'locked' ? { ...submission.draft } : null,
-          score: score.score, coreCausal: score.coreCausal, reverse: score.reverse,
-          eligible: submission.status === 'locked' && score.score > 0,
-          items: score.items.map((item) => ({ id: item.id, kind: item.kind, core: item.core, reverse: item.reverse, weight: item.weight, matched: item.matched })),
+          playerId: player.id,
+          status: submission.status,
+          draft: null,
+          score: 0,
+          contentScore: 0,
+          precisionScore: 0,
+          submitCount: 0,
+          coreCausal: 0,
+          reverse: 0,
+          eligible: false,
+          items: story.rubric.map((item) => ({ id: item.id, kind: item.kind, core: item.core, reverse: item.reverse, weight: item.weight, matched: false })),
         };
       });
       const ranked = rankRows(rows.filter((row) => row.eligible));
       const best = ranked[0];
-      const winnerIds = best ? ranked.filter((row) => row.score === best.score && row.coreCausal === best.coreCausal && row.reverse === best.reverse).map((row) => row.playerId) : [];
+      const winnerIds = best
+        ? ranked
+          .filter((row) => row.score === best.score && row.coreCausal === best.coreCausal && row.reverse === best.reverse && (row.submitCount ?? 1) === (best.submitCount ?? 1))
+          .map((row) => row.playerId)
+        : [];
       for (const winnerId of winnerIds) room.roomScores[winnerId] = (room.roomScores[winnerId] ?? 0) + 1;
       room.result = { stage: 'scores', intro: story.intro, answer: story.answer, path: story.path, rows, winnerIds, rubricVersion: story.rubricVersion };
       room.phase = 'result';
@@ -761,6 +802,7 @@ export class RoomService {
       room.candidates = [];
       room.votes = {};
       room.lockedStory = null;
+      room.roundId = null;
       room.timeline = [];
       room.clues = [];
       room.submissions = {};
@@ -801,9 +843,21 @@ export class RoomService {
   snapshot(room: RoomInternal, playerId: string): RoomSnapshot {
     const player = this.requirePlayer(room, playerId);
     const submissions: Record<string, SubmissionView> = {};
-    for (const member of room.players) submissions[member.id] = { status: room.submissions[member.id]?.status ?? 'draft' };
+    for (const member of room.players) {
+      const sub = room.submissions[member.id];
+      const status = sub?.status ?? 'draft';
+      submissions[member.id] = {
+        status,
+        submitCount: sub?.submitCount ?? (status === 'locked' ? 1 : 0),
+      };
+    }
     const own = room.submissions[playerId];
-    const mySubmission: SubmissionView = { status: own?.status ?? 'draft', draft: own ? { ...own.draft } : { ...EMPTY_DRAFT } };
+    const ownStatus = own?.status ?? 'draft';
+    const mySubmission: SubmissionView = {
+      status: ownStatus,
+      draft: own ? { ...own.draft } : { ...EMPTY_DRAFT },
+      submitCount: own?.submitCount ?? (ownStatus === 'locked' ? 1 : 0),
+    };
     const result = room.result ? {
       stage: room.result.stage, intro: room.result.intro, rubricVersion: room.result.rubricVersion,
       ...(room.result.stage !== 'intro' ? { answer: room.result.answer, path: room.result.path } : {}),
@@ -814,6 +868,7 @@ export class RoomService {
       players: room.players.map(playerView), stories: STORIES.map(publicStory),
       candidates: room.candidates.map((candidate) => ({ storyId: candidate.storyId, nominatorIds: [...candidate.nominatorIds] })),
       votes: { ...room.votes }, lockedStory: room.lockedStory ? publicStory(room.lockedStory) : null,
+      roundId: room.roundId ?? null,
       timeline: room.timeline.map((event) => ({ ...event })), clues: room.clues.map((clue) => ({ ...clue })),
       submissions, mySubmission, result, roomScores: { ...room.roomScores }, hostMode: this.hostMode,
       hintRequest: room.hintRequest ? { ...room.hintRequest, confirmedIds: [...room.hintRequest.confirmedIds] } : null,

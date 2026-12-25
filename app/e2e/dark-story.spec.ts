@@ -20,7 +20,8 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     await host.goto('/');
     await fillAccess(host, '悬疑房主');
     await host.getByRole('button', { name: '开始会话' }).click();
-    await expect(host.locator('.topic-card')).toHaveCount(43);
+    await expect(host.locator('.topic-card').first()).toBeVisible();
+    expect(await host.locator('.topic-card').count()).toBeGreaterThanOrEqual(43);
 
     // Ensure no topic category badge contains 汤
     const metas = await host.locator('.topic-meta').allTextContents();
@@ -42,8 +43,8 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     await appleCard(guest).getByRole('button', { name: '投票', exact: true }).click();
     await host.getByRole('button', { name: '开始', exact: true }).click();
 
-    await expect(host.locator('.msg-opening')).toContainText('外婆');
-    await expect(guest.locator('.msg-opening')).toContainText('外婆');
+    await expect(host.locator('.case-pinned')).toContainText('外婆');
+    await expect(guest.locator('.case-pinned')).toContainText('外婆');
 
     await host.getByRole('textbox', { name: '输入消息' }).fill('孩子吃的苹果有毒吗？');
     await host.getByRole('button', { name: '发送', exact: true }).click();
@@ -55,13 +56,13 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     await expect(host.locator('.msg-hint-card')).toContainText('拆开问');
 
     await host.getByRole('button', { name: '提交答案' }).click();
-    await host.getByLabel('实际发生了什么？').fill('外婆自然死亡，孩子吃了毒苹果');
-    await host.getByLabel('关键人物与关系是什么？').fill('母亲杀死孩子');
-    await host.getByLabel('核心动机是什么？').fill('母亲在发现异常后作出极端处理');
-    await host.getByLabel('最关键的手法、因果与反转是什么？').fill('猪吃掉孩子遗体，母亲睡在猪圈');
-    await host.getByRole('button', { name: '提交', exact: true }).click();
+    await host.getByRole('textbox', { name: '你的推理答案' }).fill('外婆自然死亡，孩子吃了毒苹果；母亲杀死孩子；母亲在发现异常后作出极端处理；猪吃掉孩子遗体，母亲睡在猪圈');
+    await host.locator('.submission-drawer').getByRole('button', { name: '提交答案', exact: true }).click();
+    await host.locator('.submit-confirm').getByRole('button', { name: '确认提交', exact: true }).click();
     await guest.getByRole('button', { name: '提交答案' }).click();
-    await guest.getByRole('button', { name: '跳过', exact: true }).click();
+    await guest.getByRole('textbox', { name: '你的推理答案' }).fill('暂时没有头绪');
+    await guest.locator('.submission-drawer').getByRole('button', { name: '提交答案', exact: true }).click();
+    await guest.locator('.submit-confirm').getByRole('button', { name: '确认提交', exact: true }).click();
     await host.getByRole('button', { name: '揭晓真相' }).click();
 
     await expect(host.getByRole('heading', { name: '真相揭晓' })).toBeVisible();
@@ -69,6 +70,7 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     const scoreDetails = host.locator('.result-details-stack details').nth(1);
     await scoreDetails.locator('summary').click();
     await expect(scoreDetails).toContainText('悬疑房主');
+    await expect(scoreDetails).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
     await expect(scoreDetails).toContainText('100 分');
   } finally {
     await hostContext.close();

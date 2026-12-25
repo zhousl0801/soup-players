@@ -7,6 +7,14 @@ export const PLAYER_COLORS = [
   { id: 'c6', value: '#718B8A', name: '青灰' },
   { id: 'c7', value: '#9A8B62', name: '麦黄' },
   { id: 'c8', value: '#70747C', name: '石灰' },
+  { id: 'c9', value: '#4F6D9A', name: '靛蓝' },
+  { id: 'c10', value: '#6B7F4E', name: '橄榄' },
+  { id: 'c11', value: '#C46D53', name: '赤陶' },
+  { id: 'c12', value: '#3F888F', name: '松石' },
+  { id: 'c13', value: '#9A5B7C', name: '梅紫' },
+  { id: 'c14', value: '#C48A3A', name: '琥珀' },
+  { id: 'c15', value: '#B8545B', name: '绯红' },
+  { id: 'c16', value: '#486369', name: '墨青' },
 ] as const;
 
 export type ColorId = (typeof PLAYER_COLORS)[number]['id'];
@@ -54,6 +62,7 @@ export interface FinalDraft {
 export interface SubmissionView {
   status: SubmissionStatus;
   draft?: FinalDraft;
+  submitCount?: number;
 }
 
 export interface DiscussionEvent {
@@ -157,6 +166,9 @@ export interface ResultRow {
   status: SubmissionStatus;
   draft: FinalDraft | null;
   score: number;
+  contentScore?: number;
+  precisionScore?: number;
+  submitCount?: number;
   coreCausal: number;
   reverse: number;
   eligible: boolean;
@@ -183,6 +195,7 @@ export interface RoomSnapshot {
   candidates: CandidateView[];
   votes: Record<string, string>;
   lockedStory: PublicStory | null;
+  roundId?: string | null;
   timeline: TimelineEvent[];
   clues: ClueView[];
   submissions: Record<string, SubmissionView>;
@@ -206,6 +219,7 @@ export interface CommandEnvelope {
 
 export interface NicknameCommand extends CommandEnvelope {
   nickname: string;
+  color?: ColorId;
 }
 
 export interface JoinCommand extends NicknameCommand {

@@ -39,13 +39,19 @@ export function scoreSubmission(story: StoryDefinition, draft: FinalDraft): Scor
   };
 }
 
-export function rankRows<T extends Pick<ResultRow, 'score' | 'coreCausal' | 'reverse' | 'playerId'>>(
+export function precisionForAttempts(submitCount: number): number {
+  return submitCount <= 1 ? 100 : Math.max(60, 100 - (submitCount - 1) * 10);
+}
+
+export function rankRows<T extends Pick<ResultRow, 'score' | 'coreCausal' | 'reverse' | 'playerId' | 'submitCount'>>(
   rows: T[],
 ): T[] {
   return rows.slice().sort((a, b) => {
     if (a.score !== b.score) return b.score - a.score;
     if (a.coreCausal !== b.coreCausal) return b.coreCausal - a.coreCausal;
     if (a.reverse !== b.reverse) return b.reverse - a.reverse;
+    const attemptsDiff = (a.submitCount ?? 1) - (b.submitCount ?? 1);
+    if (attemptsDiff !== 0) return attemptsDiff;
     return a.playerId.localeCompare(b.playerId);
   });
 }

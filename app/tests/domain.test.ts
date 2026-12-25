@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MemoryRoomRepository } from '../src/server/repository';
 import { RoomService } from '../src/server/room-service';
-import { rankRows, scoreSubmission } from '../src/server/scoring';
+import { PLAYER_COLORS } from '../src/shared/contracts';
+import { precisionForAttempts, rankRows, scoreSubmission } from '../src/server/scoring';
 import { STORIES } from '../src/server/content';
 import { DomainError } from '../src/server/types';
 
@@ -39,6 +40,24 @@ test('固定 8 席、颜色唯一、默认已准备，第 9 人无法加入', as
   assert.equal(new Set(room.players.map((player) => player.color)).size, 8);
   assert.equal(room.players.every((player) => player.ready), true);
   await assert.rejects(service.join(room.code, '第九人', 'ninth'), /8 个席位/);
+});
+
+test('create / join 传入可选首选颜色：空闲时生效，被占用或无效时回退默认空闲颜色', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'host-color', 'c4');
+  assert.equal(host.color, 'c4');
+
+  const { player: guestSame } = await service.join(room.code, '撞色访客', 'guest-same', 'c4');
+  assert.equal(guestSame.color, 'c1', '首选颜色已被占用时应回退到第一个空闲颜色 c1');
+
+  const { player: guestFree } = await service.join(room.code, '选色访客', 'guest-free', 'c6');
+  assert.equal(guestFree.color, 'c6', '空闲首选颜色应直接生效');
+
+  const { player: guestInvalid } = await service.join(room.code, '无效色访客', 'guest-invalid', 'c99' as 'c1');
+  assert.equal(guestInvalid.color, 'c2', '无效首选颜色应回退到第一个空闲颜色 c2');
+  assert.equal(PLAYER_COLORS.length, 16);
+  const { player: guestC16 } = await service.join(room.code, '墨青访客', 'guest-c16', 'c16');
+  assert.equal(guestC16.color, 'c16');
 });
 
 test('房主可一步选题或随机开局，并保留人数与权限校验', async () => {
@@ -351,4 +370,64 @@ test('create / join / resume 持久化失败时完整回滚内存状态，恢复
   const resumed2 = await service.resume(room.code, hostToken, 'conn-resume-2');
   assert.equal(resumed2.player.connectionId, 'conn-resume-2');
   assert.equal(resumed2.previousConnectionId, 'conn-resume-1');
+});
+
+test('多次提交递增 submitCount、按精准分折算最终分，同分时提交次数少者优先', async () => {
+  assert.equal(precisionForAttempts(1), 100);
+  assert.equal(precisionForAttempts(2), 90);
+  assert.equal(precisionForAttempts(3), 80);
+  assert.equal(precisionForAttempts(4), 70);
+  assert.equal(precisionForAttempts(5), 60);
+  assert.equal(precisionForAttempts(9), 60);
+
+  const ranked = rankRows([
+    { playerId: 'a', score: 90, coreCausal: 1, reverse: 1, submitCount: 2 },
+    { playerId: 'b', score: 90, coreCausal: 1, reverse: 1, submitCount: 1 },
+    { playerId: 'c', score: 90, coreCausal: 1, reverse: 1, submitCount: 3 },
+  ]);
+  assert.deepEqual(ranked.map((row) => row.playerId), ['b', 'a', 'c']);
+
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: p1 } = await service.create('一次满分', 's1');
+  const { player: p2 } = await service.join(room.code, '二次满分', 's2');
+  const { player: p3 } = await service.join(room.code, '三次满分', 's3');
+  await service.startGame(p1.id, 'sg-multi', 'ST-SEA');
+
+  const singleFieldPerfect = {
+    event: '多年前海难中同伴让他吃下同伴的肉，如今真正的汤味道不同，男子愧疚，当年吃的是人肉，味道不一样发现真相',
+    people: '',
+    motive: '',
+    twist: '',
+  };
+
+  await service.lockSubmission(p1.id, 'p1-1', singleFieldPerfect);
+  await service.lockSubmission(p2.id, 'p2-1', { event: '先猜一次', people: '', motive: '', twist: '' });
+  await service.lockSubmission(p2.id, 'p2-2', singleFieldPerfect);
+  await service.lockSubmission(p3.id, 'p3-1', { event: '第一次猜', people: '', motive: '', twist: '' });
+  await service.lockSubmission(p3.id, 'p3-2', { event: '第二次猜', people: '', motive: '', twist: '' });
+  await service.lockSubmission(p3.id, 'p3-3', singleFieldPerfect);
+
+  const sysTexts = room.timeline.filter((event) => event.type === 'system').map((event) => event.text);
+  assert.ok(sysTexts.includes('一次满分 已提交答案。'));
+  assert.ok(sysTexts.includes('二次满分 重新提交了答案（第 2 次）。'));
+  assert.ok(sysTexts.includes('三次满分 重新提交了答案（第 3 次）。'));
+
+  await service.reveal(p1.id, 'reveal-multi');
+  const snap = service.snapshot(room, p1.id);
+  const r1 = snap.result?.rows?.find((row) => row.playerId === p1.id);
+  const r2 = snap.result?.rows?.find((row) => row.playerId === p2.id);
+  const r3 = snap.result?.rows?.find((row) => row.playerId === p3.id);
+  assert.equal(r1?.contentScore, 100);
+  assert.equal(r1?.submitCount, 1);
+  assert.equal(r1?.precisionScore, 100);
+  assert.equal(r1?.score, 100);
+  assert.equal(r2?.contentScore, 100);
+  assert.equal(r2?.submitCount, 2);
+  assert.equal(r2?.precisionScore, 90);
+  assert.equal(r2?.score, 90);
+  assert.equal(r3?.contentScore, 100);
+  assert.equal(r3?.submitCount, 3);
+  assert.equal(r3?.precisionScore, 80);
+  assert.equal(r3?.score, 80);
+  assert.deepEqual(snap.result?.winnerIds, [p1.id]);
 });

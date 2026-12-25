@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
 import { clearSession, commandId, CommandError, joinRoom, loadSession, socket } from '../api';
-import type { JoinResult, RoomSnapshot } from '../../shared/contracts';
+import type { ColorId, JoinResult, RoomSnapshot } from '../../shared/contracts';
 import { ClaudeMark } from './Claude';
 
 interface AccessState {
@@ -13,6 +13,7 @@ interface HomeProps {
   onError: (message: string) => void;
   nicknameValue: string;
   onNicknameChange: (value: string) => void;
+  preferredColor: ColorId;
   manualJoinRef: MutableRefObject<boolean>;
   autoResumeRef: MutableRefObject<Promise<void> | null>;
   snapshotRef: MutableRefObject<RoomSnapshot | null>;
@@ -34,6 +35,7 @@ export function Home({
   onError,
   nicknameValue,
   onNicknameChange,
+  preferredColor,
   manualJoinRef,
   autoResumeRef,
   snapshotRef,
@@ -161,7 +163,7 @@ export function Home({
       await connectIfNeeded();
       localStorage.setItem('soup:nickname', nickname);
       if (mode === 'create') {
-        onJoined(await joinRoom('room:create', { nickname, commandId: commandId() }));
+        onJoined(await joinRoom('room:create', { nickname, color: preferredColor, commandId: commandId() }));
       } else {
         const existingSession = loadSession(normalizedCode);
         if (existingSession) {
@@ -173,7 +175,7 @@ export function Home({
             clearSession(normalizedCode);
           }
         }
-        onJoined(await joinRoom('room:join', { nickname, code: normalizedCode, commandId: commandId() }));
+        onJoined(await joinRoom('room:join', { nickname, code: normalizedCode, color: preferredColor, commandId: commandId() }));
       }
     } catch (error) {
       if (!snapshotRef.current && socket.connected && !(error instanceof CommandError)) {

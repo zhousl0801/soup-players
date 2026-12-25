@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import type { FinalDraft } from '../shared/contracts.js';
 import type { DecisionRecord } from './ai/adjudicator.js';
 import type { GuideStateInternal, RoomInternal, RoomRepository } from './types.js';
 
@@ -125,7 +126,9 @@ export class SQLiteRoomRepository implements RoomRepository {
       code: room.code,
       phase: room.phase,
       lobbyStage: room.lobbyStage,
-      lockedStory: room.lockedStory ? JSON.stringify(room.lockedStory) : null,
+      lockedStory: room.lockedStory
+        ? JSON.stringify({ ...room.lockedStory, ...(room.roundId ? { __roundId: room.roundId } : {}) })
+        : null,
       result: room.result ? JSON.stringify(room.result) : null,
       roomScores: JSON.stringify(room.roomScores),
       seq: room.seq,
@@ -149,7 +152,13 @@ export class SQLiteRoomRepository implements RoomRepository {
     const voteStatement = this.db.prepare('INSERT INTO votes(room_code,player_id,choice) VALUES(?,?,?)');
     for (const [playerId, choice] of Object.entries(room.votes)) voteStatement.run(room.code, playerId, choice);
     const submissionStatement = this.db.prepare('INSERT INTO submissions(room_code,player_id,status,draft_json) VALUES(?,?,?,?)');
-    for (const [playerId, submission] of Object.entries(room.submissions)) submissionStatement.run(room.code, playerId, submission.status, JSON.stringify(submission.draft));
+    for (const [playerId, submission] of Object.entries(room.submissions)) {
+      const payload = {
+        ...submission.draft,
+        ...(submission.submitCount ? { submitCount: submission.submitCount } : {}),
+      };
+      submissionStatement.run(room.code, playerId, submission.status, JSON.stringify(payload));
+    }
     const clueStatement = this.db.prepare('INSERT INTO clues(room_code,id,kind,category,title,source_question_id,creator_id) VALUES(?,?,?,?,?,?,?)');
     for (const clue of room.clues) clueStatement.run(room.code, clue.id, clue.kind, clue.category, clue.title, clue.sourceQuestionId ?? null, clue.creatorId);
     const commandStatement = this.db.prepare('INSERT INTO room_commands(room_code,dedup_key,result_json,created_at) VALUES(?,?,?,?)');
@@ -182,6 +191,15 @@ export class SQLiteRoomRepository implements RoomRepository {
     const commands = this.db.prepare('SELECT dedup_key,result_json FROM room_commands WHERE room_code = ?').all(code) as { dedup_key: string; result_json: string }[];
     const decisions = this.db.prepare('SELECT question_id,record_json FROM decisions WHERE room_code = ?').all(code) as { question_id: string; record_json: string }[];
     const guides = this.db.prepare('SELECT * FROM guide_state WHERE room_code = ?').all(code) as Record<string, unknown>[];
+    const rawLockedStory = row.locked_story_json
+      ? JSON.parse(String(row.locked_story_json)) as Record<string, unknown>
+      : null;
+    const roundId = rawLockedStory && typeof rawLockedStory.__roundId === 'string'
+      ? rawLockedStory.__roundId
+      : null;
+    if (rawLockedStory && '__roundId' in rawLockedStory) {
+      delete rawLockedStory.__roundId;
+    }
     return {
       code,
       phase: row.phase as RoomInternal['phase'],
@@ -199,7 +217,8 @@ export class SQLiteRoomRepository implements RoomRepository {
       })),
       candidates: candidates.map((candidate) => ({ storyId: candidate.story_id, nominatorIds: JSON.parse(candidate.nominator_ids_json) })),
       votes: Object.fromEntries(votes.map((vote) => [vote.player_id, vote.choice])),
-      lockedStory: row.locked_story_json ? JSON.parse(String(row.locked_story_json)) : null,
+      lockedStory: rawLockedStory as RoomInternal['lockedStory'],
+      roundId,
       timeline: timeline.map((event) => JSON.parse(event.payload_json)),
       clues: clues.map((clue) => ({
         id: String(clue.id),
@@ -209,7 +228,20 @@ export class SQLiteRoomRepository implements RoomRepository {
         sourceQuestionId: clue.source_question_id ? String(clue.source_question_id) : undefined,
         creatorId: String(clue.creator_id),
       })),
-      submissions: Object.fromEntries(submissions.map((submission) => [submission.player_id, { status: submission.status, draft: JSON.parse(submission.draft_json) }])),
+      submissions: Object.fromEntries(submissions.map((submission) => {
+        const parsed = JSON.parse(submission.draft_json) as Partial<FinalDraft> & { submitCount?: unknown };
+        const rawCount = typeof parsed.submitCount === 'number' && Number.isFinite(parsed.submitCount) && parsed.submitCount >= 0
+          ? Math.floor(parsed.submitCount)
+          : undefined;
+        const submitCount = rawCount ?? (submission.status === 'locked' ? 1 : 0);
+        const draft: FinalDraft = {
+          event: typeof parsed.event === 'string' ? parsed.event : '',
+          people: typeof parsed.people === 'string' ? parsed.people : '',
+          motive: typeof parsed.motive === 'string' ? parsed.motive : '',
+          twist: typeof parsed.twist === 'string' ? parsed.twist : '',
+        };
+        return [submission.player_id, { status: submission.status, draft, submitCount }];
+      })),
       result: row.result_json ? JSON.parse(String(row.result_json)) : null,
       roomScores: JSON.parse(String(row.room_scores_json)),
       seq: Number(row.seq),

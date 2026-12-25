@@ -10,11 +10,15 @@ import { DARK_STORIES } from '../src/server/story-bank-dark';
 const requiredNewStories = [
   'ST-COUNT', 'ST-PHONE', 'ST-PAINTING', 'ST-WINDOW-RAIN', 'ST-MOUNTAIN', 'ST-KNOCK',
   'ST-FIFTH', 'ST-APPLE', 'ST-PEEPHOLE-BLACK', 'ST-RED-EYE', 'ST-OLD-CLOTHES',
+  'ST-ASH-POWDER', 'ST-EXECUTIONER-MASK', 'ST-SAWDUST', 'ST-GREEN-COAT',
+  'ST-ELEVATOR-WEIGHT', 'ST-NIGHT-TAPE', 'ST-DOUBLE-ECHO', 'ST-TAILOR-SIZE',
+  'ST-BABY-MONITOR', 'ST-LOOP-TUNNEL', 'ST-THIRD-WINDOW', 'ST-VOICE-TEXT',
+  'ST-DRY-WELL', 'ST-EXTRA-SHADOW',
 ];
 
-test('题库包含原有 3 题和新增 40 题，每道新题都有来源记录', () => {
-  assert.equal(STORIES.length, 43);
-  assert.equal(DARK_STORIES.length, 40);
+test('题库包含原有 3 题和新增 60 题，每道新题都有来源记录', () => {
+  assert.equal(STORIES.length, 63);
+  assert.equal(DARK_STORIES.length, 60);
   assert.doesNotThrow(() => validateStories(STORIES));
   for (const storyId of requiredNewStories) assert.ok(STORIES.some((story) => story.storyId === storyId), storyId);
   for (const story of DARK_STORIES) {
@@ -28,7 +32,7 @@ test('题库包含原有 3 题和新增 40 题，每道新题都有来源记录'
   for (const storyId of Object.keys(CONTENT_SOURCES)) assert.ok(DARK_STORIES.some((story) => story.storyId === storyId), `多余来源 ${storyId}`);
 });
 
-test('43 道题的 rubric 均能确定性地得到满分，公开卡片不泄露汤底', () => {
+test('63 道题的 rubric 均能确定性地得到满分，公开卡片不泄露汤底', () => {
   const seaStory = STORIES.find((story) => story.storyId === 'ST-SEA');
   assert.ok(seaStory);
   assert.equal(seaStory.path.some((item) => item.includes('汤面')), false, 'ST-SEA path 不应含“汤面”');
@@ -56,6 +60,17 @@ test('43 道题的 rubric 均能确定性地得到满分，公开卡片不泄露
     for (const secretField of ['answer', 'path', 'intro', 'facts', 'rubric', 'manualHints']) {
       assert.equal(secretField in publicCard, false, `${story.storyId}.${secretField}`);
     }
+  }
+  for (const story of DARK_STORIES.slice(40)) {
+    const official = scoreSubmission(story, {
+      event: story.answer,
+      people: '',
+      motive: '',
+      twist: '',
+    });
+    assert.equal(official.score, 100, `${story.storyId} 官方答案未达满分`);
+    assert.equal(official.coreCausal, 1, `${story.storyId} 官方答案核心因果未满`);
+    assert.equal(official.reverse, 1, `${story.storyId} 官方答案核心反转未满`);
   }
 });
 

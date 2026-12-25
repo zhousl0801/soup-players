@@ -11,13 +11,15 @@ services:
       DATA_DIR: /data
       ACCESS_CODE: ${ACCESS_CODE:?请在 .env 中设置公司共享访问口令}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
-      AI_API_KEY: ${AI_API_KEY:-}
-      AI_BASE_URL: ${AI_BASE_URL:-https://api.openai.com/v1}
-      AI_MODEL: ${AI_MODEL:-gpt-4o-mini}
+      AI_API_KEY_FILE: /run/secrets/ai_api_key
+      AI_BASE_URL: ${AI_BASE_URL:-https://api.deepseek.com/v1}
+      AI_MODEL: ${AI_MODEL:-deepseek-flash}
       AI_MAX_CONCURRENT: ${AI_MAX_CONCURRENT:-2}
       AI_TOTAL_REQUEST_BUDGET: ${AI_TOTAL_REQUEST_BUDGET:-1000}
-      AI_TIMEOUT_MS: ${AI_TIMEOUT_MS:-12000}
-      AI_MAX_TOKENS: ${AI_MAX_TOKENS:-300}
+      AI_TIMEOUT_MS: ${AI_TIMEOUT_MS:-20000}
+      AI_MAX_TOKENS: ${AI_MAX_TOKENS:-2000}
+    secrets:
+      - ai_api_key
     volumes:
       - soup_data:/data
     healthcheck:
@@ -26,6 +28,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+secrets:
+  ai_api_key:
+    file: ${AI_API_KEY_SECRET_FILE:-../.secrets/ai_api_key}
 
 volumes:
   soup_data:

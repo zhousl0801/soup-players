@@ -34,7 +34,7 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
     <main className="result-canvas">
       <div className="result-container">
         <header className="result-header">
-          <ClaudeMark size={28} />
+          <ClaudeMark size={28} color="#1F1E1D" label="主理人" />
           <h1>真相揭晓</h1>
           {!isLegacyIncomplete && (
             <p className="result-summary">
@@ -91,7 +91,9 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
                         <span className="score-value">{row.score} 分</span>
                       </div>
                       <p className="score-meta">
-                        核心因果 {Math.round(row.coreCausal * 100)}% · 关键反转 {Math.round(row.reverse * 100)}% · {row.status === 'locked' ? '已提交' : row.status === 'skip' ? '已跳过' : '缺交'}
+                        {row.status === 'locked' && typeof row.contentScore === 'number' && typeof row.precisionScore === 'number' && typeof row.submitCount === 'number'
+                          ? `内容 ${row.contentScore} 分 · 提交 ${row.submitCount} 次 · 精准分 ${row.precisionScore} · 核心因果 ${Math.round(row.coreCausal * 100)}% · 关键反转 ${Math.round(row.reverse * 100)}%`
+                          : `核心因果 ${Math.round(row.coreCausal * 100)}% · 关键反转 ${Math.round(row.reverse * 100)}% · ${row.status === 'locked' ? '已提交' : row.status === 'skip' ? '已跳过' : '缺交'}`}
                       </p>
                       {row.draft && <p className="submission-text">{draftText(row.draft)}</p>}
                       <div className="rubric-items">
