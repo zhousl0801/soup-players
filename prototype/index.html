@@ -1,0 +1,2250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>汤局 · 可交互原型 v0.9</title>
+<style>
+/* ============ 设计令牌（依据设计稿 3.3，暖灰 + 暖陶橙） ============ */
+:root {
+  --bg: #F7F5F0;
+  --sidebar: #EFEDE7;
+  --panel: #FCFBF8;
+  --text: #292825;
+  --text-2: #73716C;
+  --accent: #C96F4A;
+  --accent-soft: #F3DDD2;
+  --yes: #4F7B65;
+  --no: #B35F56;
+  --neutral: #85817A;
+  --paper: #F4EEDF;
+  --line: #E2DED5;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --serif: "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+  --shadow-pop: 0 8px 30px rgba(41, 40, 37, 0.14);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font-family: var(--sans); font-size: 15px; line-height: 1.6;
+}
+button { font-family: inherit; color: inherit; cursor: pointer; }
+input, textarea, select { font-family: inherit; font-size: 15px; color: var(--text); }
+h1, h2, h3 { margin: 0; font-weight: 600; }
+.muted { color: var(--text-2); }
+.serif { font-family: var(--serif); }
+
+/* ============ 通用按钮 ============ */
+.btn {
+  border: 1px solid var(--line); background: var(--panel); border-radius: var(--radius);
+  padding: 8px 16px; font-size: 14px; transition: background .15s, border-color .15s;
+}
+.btn:hover { background: var(--sidebar); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { background: #B8623F; }
+.btn.primary:disabled { background: #D9A88F; border-color: #D9A88F; cursor: not-allowed; }
+.btn.ghost { border-color: transparent; background: transparent; }
+.btn.ghost:hover { background: var(--sidebar); }
+.btn.sm { padding: 5px 10px; font-size: 13px; border-radius: 8px; }
+.btn.danger-ghost { color: var(--no); border-color: transparent; background: transparent; }
+.btn.danger-ghost:hover { background: #F6E7E5; }
+
+/* ============ 首页 / 通用布局 ============ */
+.home-shell { display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }
+.side-nav { background: var(--sidebar); padding: 24px 14px; display: flex; flex-direction: column; gap: 4px; }
+.brand { display: flex; align-items: center; gap: 8px; padding: 6px 10px 18px; font-size: 18px; font-weight: 700; }
+.brand .logo {
+  width: 26px; height: 26px; border-radius: 8px; background: var(--accent); color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-family: var(--serif); font-size: 15px;
+}
+.nav-item { padding: 8px 10px; border-radius: 8px; color: var(--text-2); border: none; background: transparent; text-align: left; font-size: 14px; }
+.nav-item.active { background: var(--panel); color: var(--text); }
+.nav-item:hover { color: var(--text); }
+.home-main { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px 24px; }
+.home-card { width: min(560px, 100%); text-align: center; }
+.home-title { font-family: var(--serif); font-size: 30px; margin-bottom: 10px; }
+.home-sub { color: var(--text-2); margin-bottom: 28px; }
+.combo {
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop); padding: 14px; text-align: left;
+}
+.combo input[type=text] {
+  width: 100%; border: none; outline: none; background: transparent; font-size: 16px; padding: 6px 4px;
+}
+.combo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
+.combo-hint { font-size: 13px; color: var(--text-2); }
+.home-actions { display: flex; gap: 12px; justify-content: center; margin-top: 20px; }
+.home-foot { margin-top: 34px; color: var(--text-2); font-size: 13px; }
+
+/* ============ 弹窗 ============ */
+.overlay {
+  position: fixed; inset: 0; background: rgba(41, 40, 37, .32); z-index: 60;
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.modal { background: var(--panel); border-radius: 14px; width: min(480px, 100%); box-shadow: var(--shadow-pop); padding: 24px; }
+.modal h2 { font-size: 18px; margin-bottom: 4px; }
+.modal .modal-sub { color: var(--text-2); font-size: 13px; margin-bottom: 18px; }
+.field { margin-bottom: 14px; }
+.field label { display: block; font-size: 13px; color: var(--text-2); margin-bottom: 6px; }
+.field input[type=text], .field select, .field textarea {
+  width: 100%; border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 12px; background: #fff; outline: none;
+}
+.field textarea { resize: vertical; min-height: 64px; }
+.field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent); }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.form-error { color: var(--no); font-size: 13px; margin-top: 8px; min-height: 18px; }
+.rules-list { font-size: 14px; display: flex; flex-direction: column; gap: 12px; }
+.rules-list li { margin-bottom: 4px; }
+
+/* ============ 等待房间 ============ */
+.lobby-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+.lobby-top h1 { font-size: 20px; }
+.lobby-share { display: flex; gap: 10px; }
+.panel-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+.player-list { display: flex; flex-direction: column; gap: 10px; }
+.player-row {
+  display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: var(--radius); background: #fff;
+}
+.avatar {
+  width: 34px; height: 34px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 14px; font-weight: 600; color: var(--panel); background: var(--neutral); flex: none;
+}
+.avatar.tone1 { background: #7C8B74; } .avatar.tone2 { background: #B8865E; } .avatar.tone3 { background: #6E7F96; }
+.player-meta { flex: 1; min-width: 0; }
+.player-name { font-weight: 600; font-size: 14px; }
+.player-sub { font-size: 12px; color: var(--text-2); }
+.badge { font-size: 12px; border-radius: 6px; padding: 2px 8px; background: var(--sidebar); color: var(--text-2); }
+.badge.host { background: var(--accent-soft); color: var(--accent); }
+.badge.ready { background: #E4EEE9; color: var(--yes); }
+.badge.offline { background: #EFEDE7; color: var(--neutral); }
+.slot-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: var(--radius); color: var(--text-2); }
+.setting-row { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.setting-row:last-child { border-bottom: none; }
+.setting-row .k { color: var(--text-2); }
+.lobby-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 18px; gap: 12px; flex-wrap: wrap; }
+.lobby-foot .status-text { color: var(--text-2); font-size: 13px; }
+
+/* ============ v0.9 等待房：8 席桌凳与身份色 ============ */
+.lobby-shell { max-width: 1180px; margin: 0 auto; padding: 22px 24px 40px; }
+.host-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.host-row .avatar.ai-host { background: #292825; color: #F7F5F0; }
+.host-label { font-size: 13px; color: var(--text-2); }
+.lobby-grid { display: grid; grid-template-columns: 1fr 340px; gap: 18px; align-items: start; }
+.seat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+@media (max-width: 1199px) {
+  .lobby-grid { grid-template-columns: 1fr; }
+  .seat-grid { grid-template-columns: repeat(8, 1fr); }
+}
+@media (max-width: 959px) {
+  .seat-grid { grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .seat-card { min-height: 164px; padding: 10px; }
+}
+.seat-card {
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+  padding: 12px; min-height: 174px; min-width: 0; display: flex; flex-direction: column; gap: 6px;
+}
+.seat-top { min-width: 0; }
+.seat-top > div { min-width: 0; flex: 1; }
+.seat-grid > * { min-width: 0; }
+.seat-name, .seat-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seat-card.empty { background: var(--bg); border-style: dashed; color: var(--text-2); }
+.seat-top { display: flex; align-items: center; gap: 8px; }
+.seat-no { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.seat-table { font-size: 13px; color: var(--text-2); }
+.seat-name { font-weight: 600; font-size: 14px; }
+.seat-sub { font-size: 12px; color: var(--text-2); }
+.seat-actions { display: flex; gap: 8px; margin-top: auto; }
+.seat-actions button { border: none; background: transparent; color: var(--accent); font-size: 12px; padding: 0; }
+.seat-scene { height: 66px; position: relative; margin: 0 auto; width: 112px; max-width: 100%; }
+.seat-character { position: absolute; left: 17px; bottom: 15px; width: 36px; height: 36px; z-index: 2; }
+.seat-character svg { display: block; width: 100%; height: 100%; }
+.seat-scene.empty .seat-character::after {
+  content: '＋'; position: absolute; inset: 5px; display: grid; place-items: center;
+  border: 1px dashed var(--line); border-radius: 50%; color: var(--text-2);
+}
+.mini-table { position: absolute; right: 5px; bottom: 18px; width: 58px; height: 8px; border-radius: 4px; background: #D8C6AA; }
+.mini-table::before, .mini-table::after { content: ''; position: absolute; top: 7px; width: 4px; height: 22px; background: #D8C6AA; border-radius: 2px; }
+.mini-table::before { left: 8px; } .mini-table::after { right: 8px; }
+.mini-stool { position: absolute; left: 20px; bottom: 4px; width: 28px; height: 7px; border-radius: 4px; background: #B9A388; }
+.mini-stool::before, .mini-stool::after { content: ''; position: absolute; top: 6px; width: 3px; height: 10px; background: #B9A388; }
+.mini-stool::before { left: 5px; } .mini-stool::after { right: 5px; }
+.claude-avatar { background: transparent !important; border-radius: 0; width: 42px; height: 42px; padding: 0; }
+.claude-avatar svg { display: block; width: 100%; height: 100%; }
+.host-row .claude-avatar { width: 44px; height: 44px; }
+.color-dot { width: 14px; height: 14px; border-radius: 50%; flex: none; border: 1px solid rgba(41,40,37,.12); }
+.swatch-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.swatch { width: 28px; height: 28px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+.swatch.active { border-color: var(--text); }
+.swatch.disabled { opacity: .3; cursor: not-allowed; }
+
+/* 候选卡（公开字段：标题 / 题材难度 / 汤面；不渲染任何内部字段） */
+.cand-list { display: flex; flex-direction: column; gap: 10px; }
+.cand-card { border: 1px solid var(--line); border-radius: var(--radius); background: #fff; padding: 12px 14px; }
+.cand-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.cand-title { font-weight: 600; font-size: 14px; }
+.cand-tags { display: flex; gap: 6px; }
+.cand-noodle { font-size: 13px; color: var(--text-2); line-height: 1.6; }
+.cand-foot { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.cand-nominators { font-size: 12px; color: var(--text-2); }
+.cand-votes { font-size: 12px; color: var(--text-2); margin-left: auto; }
+
+/* 提交状态（公共可见，不含草案内容） */
+.submit-status-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; }
+.submit-badge { font-size: 12px; border-radius: 6px; padding: 2px 8px; background: var(--sidebar); color: var(--text-2); }
+.submit-badge.locked { background: #E4EEE9; color: var(--yes); }
+.submit-badge.skip { background: var(--sidebar); color: var(--neutral); }
+.submit-badge.missing { background: #F6E7E5; color: var(--no); }
+
+/* 揭晓与评分 */
+.reveal-step { margin-bottom: 18px; }
+.intro-line { font-family: var(--serif); font-size: 16px; padding: 12px 14px; background: var(--paper); border-radius: var(--radius); }
+.score-card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 10px; background: #fff; }
+.score-head { display: flex; align-items: center; gap: 10px; }
+.score-num { font-size: 18px; font-weight: 700; margin-left: auto; }
+.score-meta { font-size: 12px; color: var(--text-2); margin-top: 4px; }
+.score-items { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.score-item.ok { color: var(--yes); }
+.score-item.miss { color: var(--text-2); }
+.champion-mark { font-size: 12px; background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 2px 8px; }
+.stand-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.stand-row:last-child { border-bottom: none; }
+.stand-score { margin-left: auto; font-variant-numeric: tabular-nums; }
+.award-scene { display: flex; align-items: center; gap: 12px; margin: 16px 0; padding: 12px 14px; background: var(--paper); border-radius: var(--radius); }
+.award-scene p { margin: 0; font-family: var(--serif); }
+.award-host { width: 46px; height: 46px; flex: none; }
+@keyframes winner-hop { 0% { transform: translateY(0) rotate(0); } 40% { transform: translateY(-12px) rotate(-5deg); } 70% { transform: translateY(-4px) rotate(4deg); } 100% { transform: translateY(0) rotate(0); } }
+@keyframes host-nod { 0%,100% { transform: rotate(0); } 50% { transform: rotate(8deg); } }
+.winner-anim { animation: winner-hop 600ms ease-out 1; }
+.award-host { animation: host-nod 600ms ease-out 1; }
+.reduce-motion .winner-anim, .reduce-motion .award-host { animation: none; }
+.reduce-motion .avatar { animation: none !important; }
+
+/* ============ 对局主场景 ============ */
+.game-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.topbar {
+  height: 54px; flex: none; display: flex; align-items: center; gap: 14px; padding: 0 18px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.topbar .brand { padding: 0; }
+.tag { font-size: 12px; color: var(--text-2); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; }
+.topbar .spacer { flex: 1; }
+.topbar .timer { color: var(--text-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+.people-btn { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); background: var(--bg); border-radius: 20px; padding: 5px 12px; }
+.people-btn .dots { display: flex; }
+.people-btn .dots .avatar { width: 22px; height: 22px; font-size: 11px; margin-left: -6px; border: 2px solid var(--panel); }
+.people-btn .dots .avatar:first-child { margin-left: 0; }
+
+/* 玩家弹层 */
+.popover {
+  position: absolute; top: 60px; right: 18px; width: 280px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: var(--shadow-pop); padding: 12px; z-index: 40;
+}
+.popover h3 { font-size: 13px; color: var(--text-2); margin-bottom: 8px; font-weight: 500; }
+.popover .player-row { border: none; padding: 6px 2px; background: transparent; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+.status-dot.online { background: var(--yes); }
+.status-dot.typing { background: var(--accent); }
+.status-dot.asking { background: #6E7F96; }
+.status-dot.reconnect { background: var(--neutral); }
+.status-dot.offline { background: #C9C5BC; }
+
+/* 固定汤面 */
+.noodle-bar { flex: none; background: var(--paper); border-bottom: 1px solid var(--line); padding: 12px 18px; }
+.noodle-bar.collapsed .noodle-full { display: none; }
+.noodle-row { display: flex; align-items: baseline; gap: 12px; }
+.noodle-label { font-size: 13px; color: var(--text-2); flex: none; }
+.noodle-text { font-family: var(--serif); font-size: 18px; flex: 1; }
+.noodle-actions { flex: none; display: flex; gap: 6px; }
+
+/* 主区双栏 */
+.game-main { flex: 1; display: flex; min-height: 0; }
+.thread-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.thread-tabs { display: flex; gap: 4px; padding: 10px 18px 0; flex: none; }
+.thread-tab { border: none; background: transparent; color: var(--text-2); padding: 7px 12px; border-radius: 8px; font-size: 14px; }
+.thread-tab.active { background: var(--sidebar); color: var(--text); }
+.thread-scroll { flex: 1; overflow-y: auto; padding: 12px 18px 8px; }
+.thread-inner { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+
+/* 消息卡 */
+.msg { border-bottom: 1px solid var(--line); padding: 10px 2px 12px; }
+.msg-head { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); margin-bottom: 4px; }
+.msg-author { font-weight: 600; color: var(--text); }
+.msg-type { font-size: 12px; }
+.msg-body { font-size: 15px; }
+.msg-reply { margin: 6px 0 0 14px; padding: 8px 10px; background: var(--bg); border-radius: 8px; font-size: 14px; }
+.msg-actions { display: flex; gap: 14px; margin-top: 6px; }
+.msg-actions button { border: none; background: transparent; color: var(--text-2); font-size: 13px; padding: 2px 0; }
+.msg-actions button:hover { color: var(--accent); }
+.answer-line { margin-top: 6px; display: flex; align-items: center; gap: 8px; }
+.answer-badge { font-size: 15px; font-weight: 600; border-radius: 8px; padding: 3px 10px; display: inline-flex; align-items: center; gap: 6px; }
+.answer-badge.yes { color: var(--yes); background: #E4EEE9; }
+.answer-badge.no { color: var(--no); background: #F6E7E5; }
+.answer-badge.neutral { color: var(--neutral); background: var(--sidebar); }
+.answer-icon { width: 14px; height: 14px; }
+.ai-name { font-size: 13px; color: var(--text-2); }
+.msg-status { font-size: 12px; color: var(--text-2); }
+.msg-status.pending { color: #6E7F96; }
+.msg-status.fault { color: var(--no); }
+.system-msg { font-size: 13px; color: var(--text-2); padding: 6px 2px; }
+
+/* 问题编号与独立回答卡 */
+.qid-badge { font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 1px 7px; }
+.avatar.ai { background: var(--neutral); }
+.msg.answer { border-left: 3px solid var(--sidebar); padding-left: 12px; }
+.answer-ref { background: var(--bg); border-radius: var(--radius); padding: 10px 12px; margin-top: 4px; }
+.ref-from { color: var(--text-2); }
+.ref-text { font-size: 14px; line-height: 1.6; word-break: break-word; }
+.ref-text.collapsed { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ref-tools { display: flex; gap: 12px; margin-top: 6px; }
+.ref-tools button { border: none; background: transparent; color: var(--text-2); font-size: 12px; padding: 0; }
+.ref-tools button:hover { color: var(--accent); }
+.ref-likers { margin-top: 6px; font-size: 12px; color: var(--text-2); }
+.msg.highlight { background: var(--accent-soft); border-radius: var(--radius); outline: 2px solid var(--accent); }
+.msg.highlight[data-qid] { padding: 10px 12px; }
+.fault-bar {
+  margin: 8px 18px; padding: 10px 14px; border: 1px solid #E8C7C2; background: #FBEFED; border-radius: var(--radius);
+  font-size: 13px; color: var(--no); display: flex; justify-content: space-between; align-items: center; gap: 10px;
+}
+
+/* 底部组合输入 */
+.input-combo { flex: none; padding: 10px 18px 16px; }
+.input-inner { max-width: 760px; margin: 0 auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 10px 12px; box-shadow: 0 2px 10px rgba(41,40,37,.06); }
+.input-mode-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.mode-select { border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 5px 10px; font-size: 13px; }
+.input-combo textarea { width: 100%; border: none; outline: none; resize: none; background: transparent; font-size: 15px; min-height: 40px; }
+.input-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; }
+.privacy-label { font-size: 12px; color: var(--text-2); }
+.send-btn { border: none; background: var(--accent); color: #fff; border-radius: 10px; padding: 7px 16px; font-size: 14px; }
+.send-btn:disabled { background: #D9A88F; cursor: not-allowed; }
+
+/* 推理板 */
+.board { flex: none; width: 320px; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+.board-head { padding: 14px 16px 8px; flex: none; }
+.board-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.board-tabs { display: flex; gap: 4px; }
+.board-tabs .thread-tab { padding: 5px 10px; font-size: 13px; }
+.board-scroll { flex: 1; overflow-y: auto; padding: 4px 16px 16px; }
+.cat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
+.cat-chip { border: 1px solid var(--line); background: var(--bg); border-radius: 14px; padding: 3px 10px; font-size: 12px; color: var(--text-2); }
+.cat-chip.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.board-item { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px; background: #fff; }
+.board-item .bi-title { font-size: 14px; margin-bottom: 4px; }
+.board-item .bi-meta { font-size: 12px; color: var(--text-2); }
+.board-item .bi-actions { display: flex; gap: 10px; margin-top: 6px; }
+.board-item .bi-actions button { border: none; background: transparent; color: var(--text-2); font-size: 12px; padding: 0; }
+.board-item .bi-actions button:hover { color: var(--accent); }
+.cat-tag { font-size: 11px; border-radius: 6px; background: var(--sidebar); padding: 2px 8px; color: var(--text-2); margin-right: 6px; }
+.board-empty { color: var(--text-2); font-size: 13px; text-align: center; padding: 30px 10px; }
+.add-hyp { border: 1px dashed var(--line); background: transparent; border-radius: var(--radius); width: 100%; padding: 10px; color: var(--text-2); font-size: 13px; }
+
+/* 抽屉（窄屏推理板 / 提交草案共用） */
+.drawer-mask { position: fixed; inset: 0; background: rgba(41,40,37,.25); z-index: 50; }
+.drawer { position: fixed; top: 0; right: 0; bottom: 0; background: var(--panel); box-shadow: var(--shadow-pop); z-index: 51; display: flex; flex-direction: column; }
+.drawer.board-drawer { width: 320px; }
+.drawer.draft-drawer { width: min(480px, 92vw); }
+.drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px; flex: none; border-bottom: 1px solid var(--line); }
+.drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px; }
+.drawer-foot { flex: none; padding: 14px 18px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 10px; }
+
+/* 提交草案 */
+.draft-field { margin-bottom: 16px; }
+.draft-field label { display: block; font-size: 13px; color: var(--text-2); margin-bottom: 6px; }
+.draft-field textarea { width: 100%; border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 12px; background: #fff; resize: vertical; min-height: 64px; }
+.draft-field textarea:disabled { background: var(--bg); color: var(--text-2); }
+.ref-block { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; margin-bottom: 16px; }
+.ref-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.ref-chip { font-size: 12px; background: var(--sidebar); border-radius: 6px; padding: 3px 8px; }
+.vote-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; }
+.vote-row .badge { margin-left: auto; }
+.feedback-box { border: 1px solid #E8D9B8; background: #FBF5E8; border-radius: var(--radius); padding: 12px 14px; font-size: 14px; margin: 12px 0; }
+.feedback-box ul { margin: 6px 0 0; padding-left: 18px; }
+
+/* ============ 结算 ============ */
+.result-shell { max-width: 820px; margin: 0 auto; padding: 40px 24px 60px; }
+.result-title { font-family: var(--serif); font-size: 26px; text-align: center; margin-bottom: 8px; }
+.result-sub { text-align: center; color: var(--text-2); margin-bottom: 30px; }
+.result-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 20px; }
+.result-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+.result-card h3 { font-size: 15px; margin-bottom: 10px; }
+.story-text { font-family: var(--serif); font-size: 16px; line-height: 1.9; }
+.path-list { margin: 0; padding-left: 20px; }
+.path-list li { margin-bottom: 6px; }
+.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.stat-cell { background: var(--bg); border-radius: var(--radius); padding: 10px 12px; }
+.stat-cell .num { font-size: 20px; font-weight: 600; }
+.stat-cell .k { font-size: 12px; color: var(--text-2); }
+.contrib-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.contrib-row:last-child { border-bottom: none; }
+.contrib-row .muted { font-size: 12px; }
+.result-actions { display: flex; gap: 12px; justify-content: center; margin-top: 30px; }
+
+/* ============ 异常遮罩 ============ */
+.overlay.full { flex-direction: column; gap: 16px; text-align: center; }
+.reconnect-card { background: var(--panel); border-radius: 14px; padding: 30px; width: min(420px, 90%); box-shadow: var(--shadow-pop); }
+.banner { position: fixed; top: 0; left: 0; right: 0; z-index: 55; background: var(--neutral); color: #fff; font-size: 13px; text-align: center; padding: 8px 16px; }
+.banner.warn { background: var(--no); }
+
+/* Toast */
+.toast {
+  position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
+  border-radius: 10px; padding: 10px 18px; font-size: 14px; z-index: 100; box-shadow: var(--shadow-pop);
+  opacity: 0; transition: opacity .2s; pointer-events: none;
+}
+.toast.show { opacity: 1; }
+
+/* 选择线索弹层内列表 */
+.ref-pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+.ref-pick-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+
+/* ============ 响应式：对局三档 ============ */
+@media (min-width: 1200px) { .board { width: 320px; } }
+@media (min-width: 1000px) and (max-width: 1199px) { .board { width: 280px; } }
+@media (max-width: 999px) {
+  .board.aside { display: none; }
+  .board-drawer-toggle { display: inline-flex; }
+  /* 紧凑顶部：隐藏品牌文字与难度/题材标签，保留图标、人数、用时与关键操作，避免中文逐字竖排 */
+  .topbar { gap: 10px; padding: 0 12px; }
+  .topbar .brand-name, .topbar .tag { display: none; }
+  .topbar .btn, .topbar .board-drawer-toggle, .people-btn { white-space: nowrap; }
+  .topbar .btn.sm { padding: 6px 10px; }
+  .people-btn { padding: 5px 10px; }
+}
+@media (min-width: 1000px) {
+  .board-drawer-toggle { display: none; }
+}
+.board-drawer-toggle {
+  align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 6px 12px; font-size: 13px;
+}
+.board-drawer-toggle .badge-count { background: var(--accent); color: #fff; border-radius: 8px; font-size: 11px; padding: 0 6px; }
+
+@media (max-width: 719px) {
+  .home-shell { grid-template-columns: 1fr; }
+  .side-nav { flex-direction: row; }
+}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="modal-root"></div>
+<div id="drawer-root"></div>
+<div id="toast" class="toast"></div>
+
+<script>
+/* ====================================================================
+ * 汤局 · 高保真可交互原型（纯静态，模拟数据；无后端 / 无真实 AI / 无持久化）
+ * ==================================================================== */
+'use strict';
+
+/* ---------- 公开选题池 ----------
+ * 候选 DOM 只允许出现 storyId(内部)、title、theme、difficulty、noodle；
+ * answer / path / rubric / keys 等内部字段只在锁定后供确定性评分使用，不进候选界面。
+ * ------------------------------------------------------------------ */
+const STORY_POOL = [
+  {
+    storyId: 'ST-SEA',
+    title: '餐厅里的海龟汤', theme: '悬疑', difficulty: '进阶',
+    noodle: '男子走进一家餐厅，点了一碗海龟汤，喝了一口之后便离开了餐厅。之后不久，他死了。',
+    summary: '男子走进餐厅喝了一口汤，之后不久，他死了。',
+    fullNoodle: '多年以前，男子曾在一场海难中被困海上。多年后的今天，他走进一家餐厅，点了一碗海龟汤，喝了一口之后便离开了餐厅。之后不久，他死了。',
+    answer: '多年前男子与同伴流落海上，同伴受伤濒死，割下自己的肉喂给他，谎称那是海龟肉。获救后他一直以为当年吃的是海龟肉。多年后他在餐厅喝到真正的海龟汤，味道与记忆不同，他这才意识到当年吃下去的是同伴的肉。愧疚与自责之下，他结束了自己的生命。',
+    path: [
+      '时间差：汤面里的“之后”间隔了很多年，并非当天发生',
+      '旧闻：多年前的海难中，同伴曾割肉喂他',
+      '真正的汤：餐厅里的味道让他意识到当年吃的是人肉'
+    ],
+    presetIntro: '真相已经准备好了。',
+    versions: { bankVersion: 'bank-2026.12', schemaVersion: 'schema-1.0', promptVersion: 'prompt-0.9', modelPolicyVersion: 'policy-1.0' },
+    answerRules: [
+      { keys: ['自杀', '自尽', '结束自己', '自己结束生命', '愧疚', '自责', '后悔', '解脱'], ans: '是' },
+      { keys: ['他杀', '谋杀', '凶手', '别人杀', '毒死', '下毒', '有毒', '毒物'], ans: '不是' },
+      { keys: ['海难', '落水', '漂流', '遇难', '沉船', '海上', '被困'], ans: '是' },
+      { keys: ['同伴', '朋友', '队友', '一起的人', '伙伴'], ans: '是' },
+      { keys: ['割肉', '人肉', '吃的肉', '喂他', '肉'], ans: '是也不是' },
+      { keys: ['味道', '尝', '口感', '不一样'], ans: '是' },
+      { keys: ['疾病', '心脏病', '癌症', '名字', '年龄', '职业', '收入'], ans: '无关' }
+    ],
+    /* 确定性 rubric：事实 / 因果、是否核心、是否关键反转、权重、匹配关键词（内部，揭晓前不展示） */
+    rubric: [
+      { id: 'F1', kind: 'fact',   core: false, reverse: false, weight: 15, keys: ['海难', '漂流', '遇难', '海上', '被困', '落水'] },
+      { id: 'F2', kind: 'fact',   core: false, reverse: false, weight: 15, keys: ['同伴', '朋友', '队友', '伙伴'] },
+      { id: 'C1', kind: 'causal',  core: true,  reverse: false, weight: 35, keys: ['人肉', '割肉', '喂他', '同伴的肉', '肉'] },
+      { id: 'R1', kind: 'causal',  core: false, reverse: true,  weight: 20, keys: ['味道', '记忆', '不一样', '海龟肉', '口感'] },
+      { id: 'F3', kind: 'fact',   core: false, reverse: false, weight: 15, keys: ['愧疚', '自责', '自杀', '结束自己', '解脱', '后悔'] }
+    ]
+  },
+  {
+    storyId: 'ST-LAMP',
+    title: '巷口的旧台灯', theme: '温情', difficulty: '新手',
+    noodle: '女孩每天路过巷口，总会多看那盏旧台灯一眼。某天台灯灭了，她却笑了。',
+    summary: '女孩每天看巷口的旧台灯，台灯灭了她却笑了。',
+    fullNoodle: '女孩每天路过巷口，都会多看那盏旧台灯一眼。那是去世的爷爷生前每晚为她留的灯。某天台灯不再亮起，她却笑了。',
+    answer: '旧台灯是去世的爷爷生前每晚为她留的夜灯。爷爷留下的遗物电路老化，台灯在这天彻底熄灭；女孩明白自己终于可以带着回忆好好往前走，于是笑着和过去告别。',
+    path: [
+      '旧台灯与去世的爷爷有关',
+      '灯灭代表遗物停止运转，不是悲剧',
+      '女孩的笑是放下与告别'
+    ],
+    presetIntro: '一盏小灯，藏着一段温柔的旧时光。',
+    versions: { bankVersion: 'bank-2026.12', schemaVersion: 'schema-1.0', promptVersion: 'prompt-0.9', modelPolicyVersion: 'policy-1.0' },
+    answerRules: [
+      { keys: ['爷爷', '亲人', '去世', '亡故', '老人'], ans: '是' },
+      { keys: ['朋友', '同学', '陌生人'], ans: '不是' },
+      { keys: ['回忆', '告别', '放下', '怀念'], ans: '是也不是' }
+    ],
+    rubric: [
+      { id: 'L1', kind: 'fact',  core: false, reverse: false, weight: 25, keys: ['爷爷', '亲人', '去世', '亡故'] },
+      { id: 'L2', kind: 'causal', core: true, reverse: false, weight: 40, keys: ['遗物', '电路', '老化', '停止', '熄灭'] },
+      { id: 'L3', kind: 'causal', core: false, reverse: true,  weight: 35, keys: ['告别', '放下', '回忆', '怀念', '往前走'] }
+    ]
+  },
+  {
+    storyId: 'ST-BALL',
+    title: '消失的橡皮球', theme: '搞笑', difficulty: '新手',
+    noodle: '男孩的橡皮球滚进巷子，再也没有滚出来。第二天他却一点也不难过。',
+    summary: '橡皮球滚进巷子没出来，男孩却不难过。',
+    fullNoodle: '男孩的橡皮球滚进窄巷，再也没有滚出来。第二天他却一点也不难过。',
+    answer: '那颗球是他攒了很久才买到、又被妹妹偷偷画花的旧球；球滚进巷子卡在排水沟里，反而帮他摆脱了一直舍不得扔的心病，所以他松了一口气。',
+    path: [
+      '球其实是被妹妹画花的旧物',
+      '卡住丢掉反而如释重负',
+      '不难过是因为卸下了包袱'
+    ],
+    presetIntro: '一颗小球，也能闹出一桩轻松的小误会。',
+    versions: { bankVersion: 'bank-2026.12', schemaVersion: 'schema-1.0', promptVersion: 'prompt-0.9', modelPolicyVersion: 'policy-1.0' },
+    answerRules: [
+      { keys: ['妹妹', '家人', '画', '脏', '旧'], ans: '是' },
+      { keys: ['卖了', '送人', '丢失难过'], ans: '不是' }
+    ],
+    rubric: [
+      { id: 'B1', kind: 'fact',  core: false, reverse: false, weight: 30, keys: ['妹妹', '画花', '旧球', '脏'] },
+      { id: 'B2', kind: 'causal', core: true, reverse: false, weight: 40, keys: ['卡住', '排水沟', '丢掉', '摆脱'] },
+      { id: 'B3', kind: 'causal', core: false, reverse: true,  weight: 30, keys: ['如释重负', '松了口气', '包袱', '不难过'] }
+    ]
+  }
+];
+
+/* ---------- 8 色低饱和玩家色板（黑色只属 AI 主理人，不入色板） ---------- */
+const PLAYER_COLORS = [
+  { key: 'c1', name: '鼠尾草', bg: '#7C8B74' },
+  { key: 'c2', name: '陶土',   bg: '#B8865E' },
+  { key: 'c3', name: '青灰',   bg: '#6E7F96' },
+  { key: 'c4', name: '灰紫',   bg: '#9A8AA8' },
+  { key: 'c5', name: '暖沙',   bg: '#C9A86A' },
+  { key: 'c6', name: '苔绿',   bg: '#6FA08B' },
+  { key: 'c7', name: '钢蓝',   bg: '#5E87A8' },
+  { key: 'c8', name: '赭红',   bg: '#B57362' }
+];
+const colorBg = (key) => (PLAYER_COLORS.find(c => c.key === key) || {}).bg || 'var(--neutral)';
+
+/* ---------- 模拟玩家 ---------- */
+const DEFAULT_PEERS = [
+  { id: 'p2', name: '小汤', role: 'peer', status: '在线', seat: 2, color: 'c2', ready: true },
+  { id: 'p3', name: '阿洛', role: 'peer', status: '在线', seat: 3, color: 'c3', ready: false },
+  { id: 'p4', name: '北河', role: 'peer', status: '重连中', seat: 4, color: 'c4', ready: true }
+];
+
+/* ---------- 全局状态（仅内存刷新即重置） ---------- */
+const state = {
+  view: 'home',                 // home | lobby | game | result | dissolved
+  me: { id: 'p1', name: '山林', role: 'host', ready: true, status: '在线', seat: 1, color: 'c1' },
+  room: {
+    code: '7K4M2Q', seats: 8, difficulty: '进阶', theme: '悬疑', mode: '过程合作 · 结尾个人还原'
+  },
+  phase: 'nominate',            // nominate | vote（等待房内阶段）
+  players: [],
+  candidates: [],               // { storyId, nominators: [playerId] }，按 storyId 合并
+  votes: {},                    // playerId -> storyId | 'abstain'
+  lockedStory: null,            // 锁定的题目对象（含内部 rubric）
+  roomScores: {},               // playerId -> 房间累计积分（跨轮保留，解散清空）
+  submissions: {},              // playerId -> { status: 'empty'|'locked'|'skip', draft:{...}, refs:[] }
+  revealStage: 'intro',         // intro | story | scores（揭晓顺序）
+  introSkipped: false,
+  reduceMotion: false,
+  messages: [],
+  clues: [],
+  hypotheses: [],
+  hints: [{ level: 1, unlocked: false, public: false }, { level: 2, unlocked: false, public: false }, { level: 3, unlocked: false, public: false }],
+  hintInitiated: false,
+  hintVotes: [],
+  draft: { event: '', people: '', motive: '', twist: '', refs: [] },
+  boardTab: 'clues',            // clues | hyp
+  threadTab: 'all',             // all | question | discuss | system
+  noodleExpanded: true,
+  boardAside: true,
+  drawer: null,                  // null | 'board' | 'draft'
+  clueFilter: '全部',
+  elapsedSec: 16 * 60 + 24,
+  startedAt: Date.now() - (16 * 60 + 24) * 1000,
+  counters: { questions: 0, asks: 0, clues: 0, submissions: 0, hints: 0 },
+  qidSeq: 20,                   // 下一个可见编号 #Qn
+  _snapshot: null,              // 重连恢复用的内存快照（非持久化）
+  faultBanner: false,
+  reconnect: null,              // null | 'brief' | 'timeout'
+  puzzleError: false,
+  probe: {}
+};
+
+/* ---------- 工具 ---------- */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let toastTimer = null;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+}
+function playerById(id) { return state.me.id === id ? state.me : state.players.find(p => p.id === id); }
+function onlinePlayers() { return [...state.players, state.me].filter(p => p.status !== '离线' && p.status !== '重连中'); }
+function uid(prefix) { return prefix + '_' + Math.random().toString(36).slice(2, 8); }
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/* ---------- 当前锁定题目 ---------- */
+function activeStory() { return state.lockedStory || STORY_POOL[0]; }
+
+/* ---------- 模拟 AI 回答引擎 ---------- */
+function mockAnswer(question) {
+  const rules = activeStory().answerRules || [];
+  const questionMarks = (question.match(/吗/g) || []).length;
+  if (questionMarks >= 2 || /而且|并且|同时|然后还|和.*还|又.*又/.test(question)) {
+    return { type: 'split', text: '这个问题包含两个前提，拆开问会更准确。' };
+  }
+  for (const rule of rules) {
+    if (rule.keys.some(k => question.includes(k))) return { type: rule.ans, text: rule.ans };
+  }
+  return { type: '无法确定', text: '无法确定' };
+}
+const ANS_CLASS = { '是': 'yes', '不是': 'no', '是也不是': 'neutral', '无关': 'neutral', '无法确定': 'neutral' };
+
+/* ---------- questionId 关联工具（全部按 id，不依赖数组位置 / DOM 相邻） ---------- */
+function nextQid() { return 'Q' + state.qidSeq++; }
+function findQuestion(qid) { return state.messages.find(m => m.type === 'question' && m.qid === qid); }
+function findAnswer(qid) { return state.messages.find(m => m.type === 'answer' && m.qid === qid); }
+function qidLabel(qid) { return '#' + qid; }
+
+/* 回答挂接到目标 questionId；重复 / 迟到结果不生成第二条回答卡 */
+function attachAnswer(qid, ans) {
+  const q = findQuestion(qid);
+  if (!q) return;
+  if (findAnswer(qid)) return;
+  q.status = 'answered';
+  state.messages.push({
+    id: uid('a'), type: 'answer', qid,
+    answerType: ans.type, answerText: ans.text, attempts: q.attempts || 1
+  });
+}
+
+/* 按 questionId 定位原问题：必要时先切换页签，再滚动并短暂高亮 */
+function locateQuestion(qid) {
+  const q = findQuestion(qid);
+  if (!q) { toast('原问题尚未加载'); return; }
+  if (state.threadTab === 'discuss' || state.threadTab === 'system') state.threadTab = 'question';
+  render();
+  requestAnimationFrame(() => {
+    const el = $(`[data-qid="${qid}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('highlight');
+    setTimeout(() => el.classList.remove('highlight'), 1600);
+  });
+}
+
+/* ---------- 身份 / 席位 ---------- */
+function allPlayers() { return [state.me, ...state.players]; }
+function occupiedColors() { return new Set(allPlayers().map(p => p.color)); }
+function freeColor() { return PLAYER_COLORS.find(c => !occupiedColors().has(c.key)); }
+function freeSeat() { for (let s = 1; s <= 8; s++) if (!allPlayers().some(p => p.seat === s)) return s; return null; }
+function statusLabel(p) { return p.status === '重连中' ? '重连中' : p.status === '离线' ? '离线' : '在线'; }
+
+/* Claude 星形角色：黑色仅用于主理人；玩家颜色来自身份色板。 */
+function claudeSvg(color, celebrating = false) {
+  return `<svg viewBox="0 0 64 64" role="img" aria-label="${celebrating ? '举手庆祝的 Claude' : 'Claude 角色'}">
+    ${celebrating ? '<path d="M19 14 L25 3 L32 10 L39 3 L45 14 L42 19 L22 19 Z" fill="#C99A45"/><path d="M14 38 L3 27 M50 38 L61 27" stroke="' + color + '" stroke-width="5" stroke-linecap="round"/>' : ''}
+    <path d="M32 5 L37 13 L46 8 L47 18 L57 17 L53 27 L61 32 L53 37 L57 47 L47 46 L46 56 L37 51 L32 59 L27 51 L18 56 L17 46 L7 47 L11 37 L3 32 L11 27 L7 17 L17 18 L18 8 L27 13 Z" fill="${color}"/>
+    <circle cx="25" cy="29" r="2.2" fill="#FFF"/><circle cx="39" cy="29" r="2.2" fill="#FFF"/>
+    <path d="M26 37 Q32 42 38 37" fill="none" stroke="#FFF" stroke-width="2" stroke-linecap="round"/>
+  </svg>`;
+}
+function claudeAvatar(color, className = '', celebrating = false) {
+  return `<span class="avatar claude-avatar ${className}">${claudeSvg(color, celebrating)}</span>`;
+}
+function seatScene(color, empty = false) {
+  return `<div class="seat-scene ${empty ? 'empty' : ''}" aria-label="${empty ? '空桌与空凳' : '一桌一凳与彩色 Claude'}">
+    <div class="seat-character">${empty ? '' : claudeSvg(color)}</div>
+    <div class="mini-table"></div><div class="mini-stool"></div>
+  </div>`;
+}
+
+/* ---------- 确定性 rubric 评分（只读锁定题库，不调用模型点名） ---------- */
+function draftToText(d) { return [d.event, d.people, d.motive, d.twist].filter(Boolean).join(' '); }
+function scoreSubmission(story, draft) {
+  const text = draftToText(draft || {});
+  const items = (story.rubric || []).map(r => {
+    const matched = r.keys.some(k => text.includes(k));
+    return { id: r.id, kind: r.kind, core: r.core, reverse: r.reverse, weight: r.weight, matched };
+  });
+  const totalW = items.reduce((s, i) => s + i.weight, 0) || 1;
+  const matchedW = items.filter(i => i.matched).reduce((s, i) => s + i.weight, 0);
+  const coreCausalItems = items.filter(i => i.kind === 'causal' && i.core);
+  const reverseItems = items.filter(i => i.reverse);
+  const cov = (arr) => {
+    if (!arr.length) return 0;
+    const tw = arr.reduce((s, i) => s + i.weight, 0) || 1;
+    return arr.filter(i => i.matched).reduce((s, i) => s + i.weight, 0) / tw;
+  };
+  return {
+    score: Math.round(matchedW / totalW * 100),
+    items,
+    coreCausal: +cov(coreCausalItems).toFixed(3),
+    reverse: +cov(reverseItems).toFixed(3)
+  };
+}
+
+/* 排名：总分 → 核心因果加权覆盖 → 关键反转加权覆盖 → 席位号（稳定并列） */
+function rankRows(rows) {
+  return rows.slice().sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.coreCausal !== a.coreCausal) return b.coreCausal - a.coreCausal;
+    if (b.reverse !== a.reverse) return b.reverse - a.reverse;
+    return a.seat - b.seat;
+  });
+}
+
+/* 内存快照：模拟重连后从房间状态重建关联（不写入 localStorage / 不跨刷新） */
+function takeSnapshot() {
+  state._snapshot = JSON.parse(JSON.stringify({
+    players: state.players, messages: state.messages, clues: state.clues,
+    hypotheses: state.hypotheses, counters: state.counters, qidSeq: state.qidSeq,
+    draft: state.draft, hints: state.hints,
+    candidates: state.candidates, votes: state.votes, submissions: state.submissions,
+    lockedStory: state.lockedStory, roomScores: state.roomScores, phase: state.phase,
+    room: state.room, me: state.me
+  }));
+}
+function restoreSnapshot() {
+  if (!state._snapshot) return;
+  const s = JSON.parse(JSON.stringify(state._snapshot));
+  state.players = s.players; state.messages = s.messages; state.clues = s.clues;
+  state.hypotheses = s.hypotheses; state.counters = s.counters; state.qidSeq = s.qidSeq;
+  state.draft = s.draft; state.hints = s.hints;
+  state.candidates = s.candidates || []; state.votes = s.votes || {};
+  state.submissions = s.submissions || {}; state.lockedStory = s.lockedStory || null;
+  state.roomScores = s.roomScores || {}; state.phase = s.phase || 'nominate';
+  state.room = s.room || state.room; state.me = s.me || state.me;
+}
+
+/* 模拟心跳计时 */
+setInterval(() => {
+  if (state.view === 'game' && !state.reconnect) {
+    state.elapsedSec++;
+    const el = $('#timer-label');
+    if (el) el.textContent = fmtTime(state.elapsedSec);
+  }
+}, 1000);
+
+/* ====================================================================
+ * 视图：首页 S01 / 创建加入 S02 / 等待房间 S03
+ * ==================================================================== */
+
+function seedLobby() {
+  state.players = DEFAULT_PEERS.map(p => ({ ...p }));
+  state.me.seat = 1; state.me.color = 'c1'; state.me.role = 'host';
+  state.phase = 'nominate';
+  state.candidates = [];
+  state.votes = {};
+  state.lockedStory = null;
+  state.submissions = {};
+  state.revealStage = 'intro';
+  state.introSkipped = false;
+  state.draft = { event: '', people: '', motive: '', twist: '', refs: [] };
+}
+
+function seedGame() {
+  if (!state.lockedStory) state.lockedStory = STORY_POOL[0];
+  state.qidSeq = 20;
+  const story = activeStory();
+  state.messages = [
+    { id: 'm1', type: 'question', qid: 'Q12', author: 'p2', text: '男子以前喝过这种汤吗？', status: 'answered', likes: ['p1', 'p3'], attempts: 1 },
+    { id: 'a1', type: 'answer', qid: 'Q12', answerType: '是', answerText: '是', attempts: 1 },
+    { id: 'm2', type: 'discuss', author: 'p3', text: '如果他是在餐厅里死亡，汤面应该会直接写出来吧？', replies: [{ author: 'p4', text: '我觉得“之后”不一定是当天。' }] },
+    { id: 'm3', type: 'system', text: '北河将 #Q17 整理为“时间”线索。' },
+    { id: 'm4', type: 'question', qid: 'Q17', author: 'p4', text: '这件事发生在很多年以前吗？', status: 'answered', likes: ['p2'], attempts: 1 },
+    { id: 'a2', type: 'answer', qid: 'Q17', answerType: '是', answerText: '是', attempts: 1 },
+    { id: 'm5', type: 'question', qid: 'Q18', author: 'p3', text: '汤里有毒吗？', status: 'pending', likes: [], attempts: 0 },
+    { id: 'm6', type: 'question', qid: 'Q19', author: 'p2', text: '他当时身体有疾病吗？', status: 'fault', likes: [], attempts: 1 }
+  ];
+  state.clues = [
+    { id: 'c1', cat: '人物', title: '男子以前喝过此汤', qid: 'Q12', by: '小汤' },
+    { id: 'c2', cat: '时间', title: '事件发生在多年以前', qid: 'Q17', by: '北河' }
+  ];
+  state.hypotheses = [
+    { id: 'h1', cat: '其他', title: '“之后”不一定是当天，可能间隔很久', status: '待验证', by: '北河' }
+  ];
+  state.counters = { questions: 4, asks: 3, clues: 2, submissions: 0, hints: 0 };
+  state.revealStage = 'intro';
+  state.introSkipped = false;
+  // 每人一份独立提交（揭晓前只公开状态，不公开草案）
+  state.submissions = {};
+  allPlayers().forEach(p => {
+    state.submissions[p.id] = { status: 'empty', draft: { event: '', people: '', motive: '', twist: '', refs: [] } };
+  });
+  state.draft = { event: '', people: '', motive: '', twist: '', refs: [] };
+  state.room.theme = story.theme; state.room.difficulty = story.difficulty;
+}
+
+function render() {
+  document.body.classList.toggle('reduce-motion', !!state.reduceMotion);
+  const app = $('#app');
+  if (state.view === 'game') saveDraftText();
+  if (state.view === 'home') app.innerHTML = renderHome();
+  else if (state.view === 'lobby') app.innerHTML = renderLobby();
+  else if (state.view === 'game') app.innerHTML = renderGame();
+  else if (state.view === 'result') app.innerHTML = renderResult();
+  else if (state.view === 'dissolved') app.innerHTML = renderDissolved();
+  if (state.view === 'game') restoreDraftText();
+  if (state.drawer === 'board') mountBoardDrawer();
+  else if (state.drawer === 'draft') mountDraftDrawer();
+  else $('#drawer-root').innerHTML = '';
+}
+
+/* ---------- S01 首页 ---------- */
+function renderHome() {
+  return `
+  <div class="home-shell">
+    <aside class="side-nav">
+      <div class="brand"><span class="logo">汤</span> 汤局</div>
+      <button class="nav-item active" data-action="nav-home">首页</button>
+      <button class="nav-item" data-action="open-rules">玩法说明</button>
+      <button class="nav-item" data-action="nav-settings">设置</button>
+    </aside>
+    <main class="home-main">
+      <div class="home-card">
+        <h1 class="home-title">一碗汤，一起问出真相</h1>
+        <p class="home-sub">每个答案都是线索，和朋友还原完整故事。</p>
+        <div class="combo">
+          <input type="text" id="home-nick" maxlength="12" placeholder="输入昵称，创建一场新的汤局…" value="${escapeHtml(state.me.name)}">
+          <div class="combo-row">
+            <span class="combo-hint">2～8 人 · AI 主持</span>
+            <button class="btn primary" data-action="open-create">创建房间</button>
+          </div>
+        </div>
+        <div class="home-actions">
+          <button class="btn" data-action="open-join">加入房间</button>
+          <button class="btn ghost" data-action="open-rules">查看玩法</button>
+        </div>
+        <p class="home-foot">读汤面 · 提问讨论 · 还原汤底</p>
+      </div>
+    </main>
+  </div>`;
+}
+
+/* ---------- S02 创建房间弹窗 ---------- */
+function openCreateModal() {
+  const nick = ($('#home-nick') || {}).value || state.me.name;
+  openModal(`
+    <h2>创建房间</h2>
+    <p class="modal-sub">过程合作讨论、结尾个人独立还原；固定 8 席，至少 2 名在线玩家即可推进。题目由全房提名投票选出，任何人都不能提前看到汤底。</p>
+    <div class="field">
+      <label>昵称（必填，进入后可修改）</label>
+      <input type="text" id="cfg-nick" maxlength="12" value="${escapeHtml(nick)}">
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>难度</label>
+        <select id="cfg-diff">
+          <option>不限</option><option>新手</option><option selected>进阶</option><option>困难</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>题材</label>
+        <select id="cfg-theme">
+          <option>不限</option><option>温情</option><option selected>悬疑</option><option>惊悚</option><option>搞笑</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-error" id="cfg-error"></div>
+    <div class="modal-actions">
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn primary" data-action="create-confirm">创建并邀请朋友</button>
+    </div>`);
+}
+
+/* ---------- S02 加入房间弹窗 ---------- */
+function openJoinModal(mode, presetCode) {
+  openModal(`
+    <h2>加入房间</h2>
+    <p class="modal-sub">输入完整邀请码后自动校验；邀请链接已携带邀请码时，只需确认昵称和房间摘要。</p>
+    <div class="field">
+      <label>邀请码</label>
+      <input type="text" id="join-code" maxlength="8" placeholder="例如 7K4M2Q" value="${escapeHtml(presetCode || '')}">
+    </div>
+    <div class="field">
+      <label>昵称</label>
+      <input type="text" id="join-nick" maxlength="12" value="${escapeHtml(state.me.name)}">
+    </div>
+    <div id="join-summary"></div>
+    <div class="form-error" id="join-error"></div>
+    <div class="modal-actions">
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn primary" data-action="join-confirm">加入房间</button>
+    </div>`);
+}
+
+/* 模拟邀请码校验分支 */
+function validateInvite(code) {
+  if (!code) return { ok: false, reason: '请输入邀请码。' };
+  if (code === '7K4M2Q') return { ok: true, summary: { people: '4 / 8', difficulty: '进阶', theme: '悬疑', status: '等待中' } };
+  if (code === 'FULL01') return { ok: false, reason: '8 席已满，无法加入。' };
+  if (code === 'START22') return { ok: false, reason: '对局已开始，新玩家不能进入；有重连身份的玩家可走“重新加入”。' };
+  return { ok: false, reason: '房间不存在或邀请码已失效，请核对后重试。' };
+}
+
+/* ---------- 玩法说明（一页） ---------- */
+function openRulesModal() {
+  openModal(`
+    <h2>玩法说明</h2>
+    <p class="modal-sub">一页看懂，不做长教程。</p>
+    <div class="rules-list">
+      <div><strong>汤面：</strong>题目给出的简短情境，所有人从同一段描述开始提问。</div>
+      <div><strong>汤底：</strong>完整真相。还原前不会公开，结算时才揭晓。</div>
+      <div><strong>主持人回答类型：</strong>是、不是、是也不是、无关、无法确定。“无法确定”表示题目信息不足，不等于主持人故障。</div>
+      <div><strong>基本礼仪：</strong>问题尽量只含一个前提；讨论只在玩家之间进行，正式提问全房公开；不私聊主持人。</div>
+      <div><strong>线索与假设：</strong>已回答的问题可整理为“已确认线索”，玩家推测放入“假设”，二者分开记录。</div>
+    </div>
+    <div class="modal-actions"><button class="btn primary" data-action="close-modal">知道了</button></div>`);
+}
+
+/* ---------- S03 等待房间：固定 8 席 · 提名 → 投票 ---------- */
+function myNomination() {
+  const c = state.candidates.find(c => c.nominators.includes(state.me.id));
+  return c ? c.storyId : null;
+}
+function tallyVotes() {
+  const tally = {};
+  allPlayers().forEach(p => {
+    const v = state.votes[p.id];
+    if (v && v !== 'abstain') tally[v] = (tally[v] || 0) + 1;
+  });
+  return tally;
+}
+function pickStoryId() {
+  const candIds = state.candidates.map(c => c.storyId);
+  if (!candIds.length) {
+    const pool = STORY_POOL.map(s => s.storyId);
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  const tally = tallyVotes();
+  const total = Object.values(tally).reduce((a, b) => a + b, 0);
+  if (total === 0) return candIds[Math.floor(Math.random() * candIds.length)];
+  const max = Math.max(...Object.values(tally));
+  const top = Object.keys(tally).filter(k => tally[k] === max);
+  return top.length === 1 ? top[0] : top[Math.floor(Math.random() * top.length)];
+}
+function publicStory(id) { return STORY_POOL.find(s => s.storyId === id); }
+
+function renderLobby() {
+  const me = state.me;
+  const online = onlinePlayers();
+  const occupied = new Set(allPlayers().map(p => p.seat));
+  const seats = Array.from({ length: 8 }, (_, i) => i + 1);
+  const myNom = myNomination();
+  const tally = tallyVotes();
+
+  const seatCards = seats.map(seat => {
+    const p = allPlayers().find(x => x.seat === seat);
+    if (!p) {
+      return `<div class="seat-card empty" data-seat="${seat}">
+        <div class="seat-top"><span class="seat-no">${seat} 号席</span><span class="seat-table">空桌 · 空凳</span></div>
+        ${seatScene('', true)}
+        <div class="seat-sub">等待加入</div>
+      </div>`;
+    }
+    const isMe = p.id === me.id;
+    const color = colorBg(p.color);
+    const nom = state.candidates.find(c => c.nominators.includes(p.id));
+    const vote = state.votes[p.id];
+    const note = p.role === 'host' ? '房主' : statusLabel(p);
+    const readyText = p.status === '离线' ? '' : (p.ready ? ' · 已准备' : ' · 未准备');
+    const extra = nom ? ` · 提名 ${publicStory(nom.storyId)?.title || ''}` : vote === 'abstain' ? ' · 已弃权' : vote ? ' · 已投票' : '';
+    return `<div class="seat-card" data-seat="${seat}" data-pid="${p.id}">
+      <div class="seat-top">
+        <span class="color-dot" style="background:${color}"></span>
+        <div>
+          <div class="seat-name">${escapeHtml(p.name)} ${isMe ? '（我）' : ''}</div>
+          <div class="seat-sub">${seat} 号席 · ${note}${readyText}${extra}</div>
+        </div>
+      </div>
+      ${seatScene(color)}
+      ${p.role === 'host' ? '<span class="badge host">房主</span>' : ''}
+      ${isMe ? `<div class="seat-actions">
+        <button data-action="open-identity">换色 / 改名</button>
+        <button data-action="toggle-ready">${p.ready ? '取消准备' : '准备'}</button>
+      </div>` : ''}
+    </div>`;
+  }).join('');
+
+  const poolCards = STORY_POOL.map(s => {
+    const cand = state.candidates.find(c => c.storyId === s.storyId);
+    const nominators = (cand ? cand.nominators : []).map(id => playerById(id)?.name).filter(Boolean);
+    const voted = state.votes[me.id] === s.storyId;
+    const myVote = state.votes[me.id];
+    const count = tally[s.storyId] || 0;
+    const publicFields = `
+      <div class="cand-head"><span class="cand-title">${escapeHtml(s.title)}</span>
+        <span class="cand-tags"><span class="tag">${escapeHtml(s.difficulty)}</span><span class="tag">${escapeHtml(s.theme)}</span></span>
+      </div>
+      <div class="cand-noodle">${escapeHtml(s.noodle)}</div>`;
+    let foot = '';
+    if (state.phase === 'nominate') {
+      const nominated = !!cand && cand.nominators.includes(me.id);
+      foot = `<div class="cand-foot">
+        ${nominated
+          ? `<button class="btn sm" data-action="nominate" data-story="${s.storyId}">撤回提名</button>`
+          : `<button class="btn sm primary" data-action="nominate" data-story="${s.storyId}">提名这题</button>`}
+        ${nominators.length ? `<span class="cand-nominators">已提名：${nominators.map(escapeHtml).join('、')}</span>` : ''}
+      </div>`;
+    } else {
+      foot = `<div class="cand-foot">
+        ${voted
+          ? `<button class="btn sm" data-action="vote" data-story="${s.storyId}">改投此题</button>`
+          : `<button class="btn sm primary" data-action="vote" data-story="${s.storyId}">投此题</button>`}
+        ${myVote === 'abstain' ? '<span class="cand-nominators">我已弃权，可改投</span>' : ''}
+        ${nominators.length ? `<span class="cand-nominators">提名：${nominators.map(escapeHtml).join('、')}</span>` : ''}
+        <span class="cand-votes">${count} 票</span>
+      </div>`;
+    }
+    return `<div class="cand-card" data-story="${s.storyId}">${publicFields}${foot}</div>`;
+  }).join('');
+
+  const canHost = me.role === 'host' && online.length >= 2;
+  return `
+  <div class="lobby-shell">
+    <div class="lobby-top">
+      <h1>房间 ${escapeHtml(state.room.code)}</h1>
+      <div class="lobby-share">
+        <button class="btn sm" data-action="copy-code">复制邀请码</button>
+        <button class="btn sm" data-action="copy-link">复制邀请链接</button>
+      </div>
+    </div>
+    <div class="host-row">
+      ${claudeAvatar('#292825', 'ai-host')}
+      <div>
+        <div class="seat-name">黑色 Claude · AI 主理人</div>
+        <div class="host-label">黑色不进入玩家色板；主理人只回答“是 / 不是 / 是也不是 / 无关 / 无法确定”。</div>
+      </div>
+    </div>
+    <div class="lobby-grid">
+      <div class="panel-card">
+        <h3 style="margin-bottom:12px">8 席 · 小桌小凳（空席保留）</h3>
+        <div class="seat-grid">${seatCards}</div>
+        <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn sm" data-action="sim-add-peer">原型：加入一名模拟玩家</button>
+          <button class="btn sm" data-action="sim-fill-eight">原型：补满 8 人</button>
+          <button class="btn sm" data-action="sim-peers-nominate">原型：其余玩家提名</button>
+          <button class="btn sm" data-action="sim-peers-vote">原型：其余玩家投票</button>
+        </div>
+      </div>
+      <div class="panel-card">
+        <h3 style="margin-bottom:8px">${state.phase === 'nominate' ? '提名题目（每人 1 题，可撤回）' : '投票选题（每人 1 票，可改 / 弃权）'}</h3>
+        <div class="cand-list">${poolCards}</div>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+          <div class="setting-row"><span class="k">在线人数</span><span>${online.length} / 8</span></div>
+          <div class="setting-row"><span class="k">未准备</span><span>${allPlayers().filter(p => p.status !== '离线' && !p.ready).length} 人</span></div>
+          <div class="setting-row"><span class="k">阶段</span><span>${state.phase === 'nominate' ? '提名' : '投票'}</span></div>
+          <div class="setting-row"><span class="k">房间累计分</span><span>${Object.values(state.roomScores).reduce((a, b) => a + b, 0)}</span></div>
+        </div>
+        <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn" data-action="leave-room">离开房间</button>
+          ${state.phase === 'vote' ? '<button class="btn" data-action="abstain">弃权</button>' : ''}
+          ${me.role === 'host' ? (state.phase === 'nominate'
+            ? `<button class="btn primary" ${canHost ? '' : 'disabled'} data-action="start-vote">开始投票</button>`
+            : `<button class="btn" data-action="back-nominate">返回提名</button><button class="btn primary" ${canHost ? '' : 'disabled'} data-action="start-game">确定题目并开局</button>`)
+            : '<span class="muted" style="font-size:13px">等待房主推进流程</span>'}
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- 弹窗容器 ---------- */
+function openModal(html) { $('#modal-root').innerHTML = `<div class="overlay" data-action="close-modal-bg"><div class="modal">${html}</div></div>`; }
+function closeModal() { $('#modal-root').innerHTML = ''; }
+
+/* ====================================================================
+ * 视图：对局主场景 S04
+ * ==================================================================== */
+let inputMode = 'discuss';   // discuss | question
+let boardScrollTop = 0;
+
+function peopleList() { return [...state.players, state.me]; }
+
+function renderGame() {
+  const me = state.me;
+  const noodleCollapsed = state.noodleExpanded === false;
+  const people = peopleList();
+  const onlineCount = onlinePlayers().length;
+  const hiddenBoard = window.innerWidth <= 999;
+
+  return `
+  ${state.reconnect === 'brief' ? '<div class="banner">正在重连，已产生的问答和线索不会丢失…</div>' : ''}
+  <div class="game-shell">
+    <header class="topbar">
+      <button class="btn ghost sm" title="导航">☰</button>
+      <span class="brand"><span class="logo">汤</span><span class="brand-name">汤局</span></span>
+      <span class="tag">${state.room.difficulty}</span>
+      <span class="tag">${state.room.theme}</span>
+      <button class="people-btn" data-action="open-people">
+        <span class="dots">${people.slice(0, 3).map(p => `<span class="avatar" style="background:${colorBg(p.color)};color:#fff">${escapeHtml(p.name[0])}</span>`).join('')}</span>
+        <span>${onlineCount}</span>
+      </button>
+      <span class="spacer"></span>
+      <span class="timer" id="timer-label">${fmtTime(state.elapsedSec)}</span>
+      <button class="btn sm" data-action="open-hint">提示</button>
+      <button class="btn sm primary" data-action="open-draft">还原汤底</button>
+      <button class="board-drawer-toggle" data-action="open-board">推理板${state.clues.length + state.hypotheses.length ? `<span class="badge-count">${state.clues.length + state.hypotheses.length}</span>` : ''}</button>
+      <button class="btn ghost sm" data-action="open-menu">⋯</button>
+    </header>
+
+    <div class="noodle-bar ${noodleCollapsed ? 'collapsed' : ''}">
+      <div class="noodle-row">
+        <span class="noodle-label">汤面</span>
+        <span class="noodle-text">${escapeHtml(noodleCollapsed ? activeStory().summary : activeStory().noodle)}</span>
+        <div class="noodle-actions">
+          <button class="btn sm ghost" data-action="toggle-noodle">${noodleCollapsed ? '展开' : '收起'}</button>
+          <button class="btn sm ghost" data-action="open-noodle">完整汤面</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="game-main">
+      <section class="thread-col">
+        <div class="thread-tabs">
+          ${[['all', '全部'], ['question', '问答'], ['discuss', '讨论'], ['system', '系统']].map(([k, label]) =>
+            `<button class="thread-tab ${state.threadTab === k ? 'active' : ''}" data-action="thread-tab" data-tab="${k}">${label}</button>`).join('')}
+        </div>
+        <div class="thread-scroll" id="thread-scroll">
+          <div class="thread-inner" id="thread-inner">${renderMessages()}</div>
+        </div>
+        ${state.faultBanner ? `
+        <div class="fault-bar">
+          <span>主持人暂时无法回答，问题已保留，可稍后重试。讨论和整理线索不受影响。</span>
+          <button class="btn sm" data-action="clear-fault">知道了</button>
+        </div>` : ''}
+        <div class="input-combo">
+          <div class="input-inner">
+            <div class="input-mode-row">
+              <button class="mode-select" data-action="switch-mode">${inputMode === 'discuss' ? '讨论 ▾' : '问主持人 ▾'}</button>
+              <span class="privacy-label" id="mode-label">${inputMode === 'discuss' ? '讨论 · 不会发送给 AI' : '问主持人 · 回答全房公开'}</span>
+            </div>
+            <textarea id="draft-input" placeholder="${inputMode === 'discuss' ? '输入讨论内容…' : '输入要问主持人的问题（尽量只含一个前提）…'}"></textarea>
+            <div class="input-foot">
+              <span class="privacy-label">全房公开</span>
+              <button class="send-btn" data-action="send">发送 ↗</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      ${!hiddenBoard ? `<aside class="board aside" id="board-aside">${renderBoard()}</aside>` : ''}
+    </div>
+  </div>
+  ${state.reconnect === 'timeout' ? `
+  <div class="overlay full">
+    <div class="reconnect-card">
+      <h2>连接已超时</h2>
+      <p class="muted" style="margin:10px 0 18px">房间和问答进度保留在原房间。</p>
+      <div style="display:flex;gap:10px;justify-content:center">
+        <button class="btn primary" data-action="retry-reconnect">重试</button>
+        <button class="btn" data-action="go-home">返回首页</button>
+      </div>
+    </div>
+  </div>` : ''}`;
+}
+
+function renderMessages() {
+  const list = state.messages.filter(m => {
+    if (state.threadTab === 'all') return true;
+    if (state.threadTab === 'question') return m.type === 'question' || m.type === 'answer';
+    if (state.threadTab === 'discuss') return m.type === 'discuss';
+    if (state.threadTab === 'system') return m.type === 'system';
+    return true;
+  });
+  if (!list.length) return '<div class="board-empty">还没有消息，从一条提问或讨论开始。</div>';
+  return list.map(renderMessage).join('');
+}
+
+function likerNames(q) {
+  return (q.likes || []).map(id => { const p = playerById(id); return p ? p.name : id; });
+}
+function contribOf(pid) {
+  const name = playerById(pid)?.name;
+  const q = state.messages.filter(m => m.type === 'question' && m.author === pid).length;
+  const same = state.messages.filter(m => m.type === 'question' && (m.likes || []).includes(pid)).length;
+  const clue = state.clues.filter(c => c.by === name).length;
+  return { q, same, clue };
+}
+
+function renderMessage(m) {
+  if (m.type === 'system') return `<div class="system-msg">系统：${escapeHtml(m.text)}</div>`;
+
+  if (m.type === 'answer') return renderAnswerCard(m);
+
+  const author = playerById(m.author);
+  const name = author ? author.name : '未知';
+  const toneBg = author ? colorBg(author.color) : 'var(--neutral)';
+
+  if (m.type === 'discuss') {
+    const replies = (m.replies || []).map(r => {
+      const ra = playerById(r.author);
+      return `<div class="msg-reply"><strong>${escapeHtml(ra ? ra.name : '未知')}：</strong>${escapeHtml(r.text)}</div>`;
+    }).join('');
+    return `
+    <div class="msg">
+      <div class="msg-head"><span class="avatar" style="background:${toneBg};color:#fff">${escapeHtml(name[0])}</span><span class="msg-author">${escapeHtml(name)}</span><span class="msg-type">讨论</span></div>
+      <div class="msg-body">${escapeHtml(m.text)}</div>
+      ${replies}
+      <div class="msg-actions">
+        <button data-action="to-hyp" data-id="${m.id}">记为假设</button>
+        <button data-action="reply-msg" data-id="${m.id}">回复</button>
+      </div>
+    </div>`;
+  }
+
+  // 正式提问（稳定 questionId #Qn）
+  let statusBadge = '';
+  if (m.status === 'answered') statusBadge = '<span class="msg-status">已回答</span>';
+  else if (m.status === 'pending') statusBadge = '<span class="msg-status pending">提问中…</span>';
+  else if (m.status === 'fault') statusBadge = '<span class="msg-status fault">主持人暂时无法回答</span>';
+
+  const likes = m.likes || [];
+  const retryLine = m.status === 'fault'
+    ? `<div class="answer-line"><button class="btn sm" data-action="retry-question" data-id="${m.id}">重试</button><span class="muted" style="margin-left:8px;font-size:12px">${m.attempts > 1 ? `第 ${m.attempts} 次尝试，编号 ${qidLabel(m.qid)} 不变` : '编号与引用关系不变'}</span></div>`
+    : '';
+
+  return `
+  <div class="msg" data-mid="${m.id}" data-qid="${m.qid}">
+    <div class="msg-head">
+      <span class="avatar" style="background:${toneBg};color:#fff">${escapeHtml(name[0])}</span>
+      <span class="msg-author">${escapeHtml(name)}</span>
+      <span class="qid-badge">${qidLabel(m.qid)}</span>
+      <span class="msg-type">正式提问</span>${statusBadge}
+    </div>
+    <div class="msg-body">${escapeHtml(m.text)}</div>
+    ${retryLine}
+    <div class="msg-actions">
+      <button data-action="same-ask" data-id="${m.id}">同问${likes.length ? ` ${likes.length}` : ''}</button>
+      ${m.status === 'answered' ? `<button data-action="to-clue" data-id="${m.id}">记为线索</button>` : ''}
+      ${m.status === 'answered' ? `<button data-action="locate" data-qid="${m.qid}">来源 ${qidLabel(m.qid)}</button>` : ''}
+    </div>
+  </div>`;
+}
+
+/* 独立回答卡：显式引用提问者昵称与原问题全文，按 questionId 关联 */
+function renderAnswerCard(a) {
+  const q = findQuestion(a.qid);
+  const author = q ? playerById(q.author) : null;
+  const authorName = author ? author.name : '未知玩家';
+  const refOpen = !!a.refOpen;
+  const badgeClass = a.answerType === 'split' ? 'neutral' : (ANS_CLASS[a.answerType] || 'neutral');
+  const badgeText = a.answerType === 'split' ? (a.answerText || '拆开问会更准确') : a.answerType;
+  const likers = q ? likerNames(q) : [];
+
+  return `
+  <div class="msg answer" data-aid="${a.id}" data-qid="${a.qid}">
+    <div class="msg-head">
+      <span class="avatar ai">AI</span>
+      <span class="msg-author">AI 主持人</span>
+      <span class="msg-type">回答 ${qidLabel(a.qid)}</span>
+    </div>
+    <div class="answer-ref" data-ref-qid="${a.qid}">
+      <div class="ref-text ${refOpen ? '' : 'collapsed'}">
+        <span class="ref-from">引用 ${escapeHtml(authorName)}：</span>${escapeHtml(q ? q.text : '（原问题已不在房间记录中）')}
+      </div>
+      <div class="ref-tools">
+        <button class="ref-toggle" data-action="toggle-ref" data-aid="${a.id}">${refOpen ? '收起' : '展开'}</button>
+        <button class="ref-locate" data-action="locate-question" data-qid="${a.qid}">定位原问题</button>
+      </div>
+    </div>
+    <div class="answer-line">
+      <span class="answer-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+      ${a.attempts > 1 ? `<span class="muted" style="font-size:12px;margin-left:8px">第 ${a.attempts} 次尝试</span>` : ''}
+    </div>
+    ${likers.length ? `<div class="ref-likers">同问：${likers.map(escapeHtml).join('、')}</div>` : ''}
+  </div>`;
+}
+
+/* ---------- 推理板 ---------- */
+function renderBoard() {
+  const clueCount = state.clues.length, hypCount = state.hypotheses.length;
+  const cats = ['全部', '人物', '时间', '地点', '动机', '手法', '其他'];
+  const items = state.boardTab === 'clues'
+    ? state.clues.filter(c => state.clueFilter === '全部' || c.cat === state.clueFilter)
+    : state.hypotheses.filter(h => state.clueFilter === '全部' || h.cat === state.clueFilter);
+
+  const body = items.length ? items.map(it => {
+    const isClue = state.boardTab === 'clues';
+    return `
+    <div class="board-item">
+      <div class="bi-title"><span class="cat-tag">${escapeHtml(it.cat)}</span>${escapeHtml(it.title)}</div>
+      <div class="bi-meta">${isClue ? `来源：${escapeHtml(it.qid ? qidLabel(it.qid) : '—')} · 整理人：${escapeHtml(it.by)}` : `状态：${escapeHtml(it.status)} · 提出人：${escapeHtml(it.by)}`}</div>
+      <div class="bi-actions">
+        ${isClue ? `
+          <button data-action="clue-source" data-id="${it.id}">查看原问答</button>
+          <button data-action="clue-rename" data-id="${it.id}">改标题</button>
+          <button data-action="clue-remove" data-id="${it.id}">移除</button>` : `
+          <button data-action="hyp-edit" data-id="${it.id}">补充</button>
+          <button data-action="hyp-verify" data-id="${it.id}">标记为待验证</button>
+          <button data-action="hyp-remove" data-id="${it.id}">移除</button>`}
+      </div>
+    </div>`;
+  }).join('') : '<div class="board-empty">从一条已回答的问题开始整理</div>';
+
+  return `
+  <div class="board-head">
+    <div class="board-title-row">
+      <h3>推理板</h3>
+      <button class="btn ghost sm" data-action="collapse-board" title="收起">⟨</button>
+    </div>
+    <div class="board-tabs">
+      <button class="thread-tab ${state.boardTab === 'clues' ? 'active' : ''}" data-action="board-tab" data-tab="clues">线索 ${clueCount}</button>
+      <button class="thread-tab ${state.boardTab === 'hyp' ? 'active' : ''}" data-action="board-tab" data-tab="hyp">假设 ${hypCount}</button>
+    </div>
+  </div>
+  <div class="board-scroll">
+    <div class="cat-chips">${cats.map(c => `<button class="cat-chip ${state.clueFilter === c ? 'active' : ''}" data-action="clue-filter" data-cat="${c}">${c}</button>`).join('')}</div>
+    ${body}
+    ${state.boardTab === 'hyp' ? '<button class="add-hyp" data-action="add-hyp">＋ 手动添加假设</button>' : ''}
+  </div>`;
+}
+
+function mountBoardDrawer() {
+  boardScrollTop = ($('#thread-scroll') || {}).scrollTop || 0;
+  $('#drawer-root').innerHTML = `
+    <div class="drawer-mask" data-action="close-drawer"></div>
+    <div class="drawer board-drawer" id="board-drawer">
+      ${renderBoard()}
+    </div>`;
+}
+
+/* ====================================================================
+ * 公共提示（三级，需另一名玩家同意） S04
+ * ==================================================================== */
+function openHintModal() {
+  const online = onlinePlayers();
+  const threshold = online.length === 2 ? 2 : Math.floor(online.length / 2) + 1;
+  const hint = state.hints[0];
+  const levelMeta = [
+    { t: '方向提示', d: '指出值得探索的维度，例如人物关系或时间差。' },
+    { t: '关联提示', d: '把两个已知事实关联起来，但不直接说出反转。' },
+    { t: '关键提示', d: '接近核心机关，仍由玩家完成因果还原。' }
+  ];
+  const body = state.hintInitiated
+    ? `
+      <p class="modal-sub">提示确认中：需要另一名在线玩家同意才会公开。发起人默认同意。</p>
+      <div id="hint-votes">${renderVoters(state.hintVotes, threshold)}</div>
+      <div class="modal-actions">
+        <button class="btn danger-ghost" data-action="withdraw-hint">撤回</button>
+      </div>`
+    : `
+      <p class="modal-sub">提示分三级，按顺序解锁，内容对全房公开。发起前请注意：可能降低推理乐趣，但不设置积分惩罚。</p>
+      ${state.hints.map((h, i) => {
+        const locked = i > 0 && !state.hints[i - 1].public;
+        return `<div class="setting-row" style="border-bottom:1px solid var(--line);padding:10px 0">
+          <span><strong>${i + 1}. ${levelMeta[i].t}</strong><br><span class="muted" style="font-size:12px">${levelMeta[i].d}</span></span>
+          <span class="badge ${locked ? 'offline' : ''}">${h.public ? '已公开' : locked ? '未解锁' : '可用'}</span>
+        </div>`;
+      }).join('')}
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn primary" ${state.hints[0].public ? 'disabled' : ''} data-action="initiate-hint">发起提示</button>
+      </div>`;
+  openModal(`<h2>公共提示</h2>${body}`);
+}
+
+function renderVoters(votes, threshold) {
+  const people = peopleList();
+  return people.map(p => {
+    const agreed = votes.includes(p.id);
+    return `<div class="vote-row"><span class="avatar" style="background:${colorBg(p.color)};color:#fff">${escapeHtml(p.name[0])}</span>${escapeHtml(p.name)}<span class="badge ${agreed ? 'ready' : 'offline'}">${agreed ? '同意' : '待确认'}</span></div>`;
+  }).join('') + `<p class="muted" style="font-size:12px;margin-top:8px">需 ${threshold} 名在线玩家同意。</p>`;
+}
+
+/* ====================================================================
+ * 个人最终提交 S05（草案仅本人可见；其他玩家只见完成状态）
+ * ==================================================================== */
+function mySub() {
+  if (!state.submissions[state.me.id]) {
+    state.submissions[state.me.id] = { status: 'empty', draft: { event: '', people: '', motive: '', twist: '', refs: [] } };
+  }
+  return state.submissions[state.me.id];
+}
+function allOnlineResolved() {
+  return onlinePlayers().every(p => {
+    const s = state.submissions[p.id];
+    return s && (s.status === 'locked' || s.status === 'skip');
+  });
+}
+function subBadge(status) {
+  if (status === 'locked') return '<span class="submit-badge locked">已锁定提交</span>';
+  if (status === 'skip') return '<span class="submit-badge skip">本轮不提交</span>';
+  return '<span class="submit-badge">未提交</span>';
+}
+
+function mountDraftDrawer() {
+  const mine = mySub();
+  // 打开抽屉时把私人草稿载入表单；锁定后只读
+  state.draft = JSON.parse(JSON.stringify(mine.draft));
+  const d = state.draft;
+  const locked = mine.status === 'locked';
+  const skipped = mine.status === 'skip';
+  const refChips = d.refs.map(rid => {
+    const c = state.clues.find(x => x.id === rid);
+    return c ? `<span class="ref-chip">${escapeHtml(c.title)}</span>` : '';
+  }).join('');
+
+  const others = allPlayers().filter(p => p.id !== state.me.id).map(p => {
+    const s = state.submissions[p.id];
+    const status = s ? s.status : 'empty';
+    return `<div class="submit-status-row">
+      <span class="avatar" style="background:${colorBg(p.color)};color:#fff">${escapeHtml(p.name[0])}</span>
+      <span>${escapeHtml(p.name)}</span>${subBadge(status)}
+    </div>`;
+  }).join('');
+
+  const resolved = allOnlineResolved();
+  const hostReveal = state.me.role === 'host' && resolved;
+
+  $('#drawer-root').innerHTML = `
+    <div class="drawer draft-drawer">
+      <div class="drawer-head">
+        <h3>我的最终还原（私人草案）</h3>
+        <button class="btn ghost sm" data-action="close-drawer">✕</button>
+      </div>
+      <div class="drawer-body">
+        <p class="muted" style="font-size:13px">过程中可反复保存私人草稿；锁定后不可修改。草案与私人引用在揭晓前仅你可见，其他人只能看到完成状态。</p>
+        <div class="draft-field">
+          <label>1. 实际发生了什么？</label>
+          <textarea id="df-event" ${locked ? 'disabled' : ''}>${escapeHtml(d.event)}</textarea>
+        </div>
+        <div class="draft-field">
+          <label>2. 关键人物与关系是什么？</label>
+          <textarea id="df-people" ${locked ? 'disabled' : ''}>${escapeHtml(d.people)}</textarea>
+        </div>
+        <div class="draft-field">
+          <label>3. 核心动机是什么？（本题适用时填写）</label>
+          <textarea id="df-motive" ${locked ? 'disabled' : ''}>${escapeHtml(d.motive)}</textarea>
+        </div>
+        <div class="draft-field">
+          <label>4. 最关键的手法或反转是什么？</label>
+          <textarea id="df-twist" ${locked ? 'disabled' : ''}>${escapeHtml(d.twist)}</textarea>
+        </div>
+        <div class="ref-block">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-size:13px">可引用：已确认线索 ${state.clues.length} 条</span>
+            <button class="btn sm" data-action="pick-ref" ${locked ? 'disabled' : ''}>选择线索</button>
+          </div>
+          <div class="ref-chips">${refChips || '<span class="muted" style="font-size:12px">尚未引用线索</span>'}</div>
+        </div>
+        <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
+          <h3 style="font-size:13px;margin-bottom:6px">其他玩家状态（不含草案内容）</h3>
+          ${others}
+        </div>
+      </div>
+      <div class="drawer-foot">
+        ${locked
+          ? '<span class="submit-badge locked">已锁定，等待揭晓</span>'
+          : skipped
+            ? '<span class="submit-badge skip">已选择本轮不提交</span>'
+            : `<button class="btn" data-action="save-private">保存私人草稿</button>
+               <button class="btn danger-ghost" data-action="skip-submit">本轮不提交</button>
+               <button class="btn primary" data-action="submit-lock">提交并锁定</button>`}
+        ${hostReveal ? '<button class="btn primary" data-action="reveal-result">揭晓结果</button>' : ''}
+      </div>
+    </div>`;
+}
+
+function readDraftForm() {
+  state.draft.event = ($('#df-event') || {}).value || '';
+  state.draft.people = ($('#df-people') || {}).value || '';
+  state.draft.motive = ($('#df-motive') || {}).value || '';
+  state.draft.twist = ($('#df-twist') || {}).value || '';
+}
+
+/* 揭晓：一次性锁定全部提交，离线 / 未锁定按缺交；评分只读锁定题库 rubric（确定性） */
+function computeResult() {
+  const story = activeStory();
+  // 在线未锁定视为缺交；离线未锁定同样按缺交
+  allPlayers().forEach(p => {
+    const s = state.submissions[p.id];
+    if (!s) state.submissions[p.id] = { status: 'missing', draft: { event: '', people: '', motive: '', twist: '', refs: [] } };
+    else if (s.status === 'empty') s.status = 'missing';
+  });
+  const rows = allPlayers().map(p => {
+    const s = state.submissions[p.id];
+    const score = s.status === 'locked' ? scoreSubmission(story, s.draft) : { score: 0, items: story.rubric.map(r => ({ id: r.id, kind: r.kind, core: r.core, reverse: r.reverse, weight: r.weight, matched: false })), coreCausal: 0, reverse: 0 };
+    return {
+      pid: p.id, name: p.name, color: p.color, seat: p.seat, status: s.status,
+      draft: s.status === 'locked' ? s.draft : null,
+      score: score.score, items: score.items, coreCausal: score.coreCausal, reverse: score.reverse,
+      eligible: s.status === 'locked' && score.score > 0
+    };
+  });
+  const eligible = rows.filter(r => r.eligible);
+  let winners = [];
+  if (eligible.length) {
+    const top = rankRows(eligible);
+    const best = top[0];
+    winners = top.filter(r => r.score === best.score && r.coreCausal === best.coreCausal && r.reverse === best.reverse).map(r => r.pid);
+  }
+  winners.forEach(pid => { state.roomScores[pid] = (state.roomScores[pid] || 0) + 1; });
+  state.result = { rows, winners, storyId: story.storyId, versions: story.versions };
+  state.revealStage = state.introSkipped ? 'story' : 'intro';
+}
+
+/* ====================================================================
+ * 结算与复盘 S06
+ * ==================================================================== */
+function renderResult() {
+  const res = state.result;
+  const story = activeStory();
+  const winners = res?.winners || [];
+  const stage = state.revealStage;
+
+  const scoreCards = (res?.rows || []).map(r => {
+    const isWinner = winners.includes(r.pid);
+    if (r.status !== 'locked') {
+      const label = r.status === 'skip' ? '本轮不提交' : '缺交';
+      return `<div class="score-card" data-pid="${r.pid}">
+        <div class="score-head">
+          ${claudeAvatar(colorBg(r.color))}
+          <span>${escapeHtml(r.name)}</span>${subBadge(r.status)}
+          <span class="score-num">0 分</span>
+        </div>
+        <div class="score-meta">${label} · 不参与获胜比较</div>
+      </div>`;
+    }
+    const itemLines = r.items.map(i => {
+      const kind = i.kind === 'causal' ? '因果' : '事实';
+      const tag = i.core ? '核心' : i.reverse ? '反转' : '';
+      return `<div class="score-item ${i.matched ? 'ok' : 'miss'}">${i.matched ? '✓' : '·'} ${i.id}（${kind}${tag ? '·' + tag : ''}·权重 ${i.weight}）${i.matched ? '已覆盖' : '未覆盖'}</div>`;
+    }).join('');
+    const ct = contribOf(r.pid);
+    const text = [r.draft.event, r.draft.people, r.draft.motive, r.draft.twist].filter(Boolean).join('；');
+    return `<div class="score-card ${isWinner ? 'champion' : ''}" data-pid="${r.pid}">
+      <div class="score-head">
+        ${claudeAvatar(colorBg(r.color), isWinner && !state.reduceMotion ? 'winner-anim' : '', isWinner)}
+        <span>${escapeHtml(r.name)}</span>
+        ${isWinner ? '<span class="champion-mark">冠军</span>' : ''}
+        <span class="score-num">${r.score} 分</span>
+      </div>
+      <div class="score-meta">核心因果覆盖 ${(r.coreCausal * 100).toFixed(0)}% · 关键反转覆盖 ${(r.reverse * 100).toFixed(0)}% · 提问 ${ct.q} · 同问 ${ct.same} · 线索 ${ct.clue}（合作贡献不计胜负分）</div>
+      <p class="story-text" style="font-size:14px;margin:8px 0">${escapeHtml(text || '（空提交）')}</p>
+      <div class="score-items">${itemLines}</div>
+    </div>`;
+  }).join('');
+
+  const standRows = allPlayers().map(p => {
+    const score = state.roomScores[p.id] || 0;
+    const isWinner = winners.includes(p.id);
+    return `<div class="stand-row" data-pid="${p.id}">
+      <span class="color-dot" style="background:${colorBg(p.color)}"></span>
+      <span>${p.seat} 号 · ${escapeHtml(p.name)}</span>
+      ${isWinner ? '<span class="champion-mark">冠军</span>' : ''}
+      <span class="stand-score">${score} 分</span>
+    </div>`;
+  }).join('');
+
+  const introBlock = stage === 'intro' ? `
+    <div class="reveal-step" data-step="intro">
+      <div class="intro-line">${escapeHtml(story.presetIntro || '真相已经准备好了。')}</div>
+      <div style="margin-top:10px;display:flex;gap:10px">
+        <button class="btn" data-action="skip-intro">跳过解说</button>
+        <button class="btn primary" data-action="next-step">继续</button>
+      </div>
+    </div>` : '';
+
+  const storyBlock = stage !== 'intro' ? `
+    <div class="reveal-step" data-step="story">
+      <div class="result-card">
+        <h3>完整汤底</h3>
+        <p class="story-text">${escapeHtml(story.answer)}</p>
+        <h3 style="margin-top:20px">关键推理路径</h3>
+        <ol class="path-list">${story.path.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ol>
+      </div>
+      ${stage === 'story' ? '<div style="margin-top:10px"><button class="btn primary" data-action="next-step">查看评分与积分</button></div>' : ''}
+    </div>` : '';
+
+  const awardLine = winners.length
+    ? `黑色 Claude · 主理人：恭喜 ${winners.map(id => escapeHtml(playerById(id)?.name || '')).join('、')}，本轮最接近真相。`
+    : '黑色 Claude · 主理人：本轮没有达到获胜线，大家的提问与讨论仍然有效。';
+  const ver = res?.versions || {};
+  const scoresBlock = stage === 'scores' ? `
+    <div class="reveal-step" data-step="scores">
+      <h3 style="margin:6px 0 10px">逐人提交与确定性评分依据</h3>
+      ${scoreCards}
+      <div class="award-scene">
+        ${claudeAvatar('#292825', state.reduceMotion ? '' : 'award-host')}
+        <p>${awardLine}</p>
+      </div>
+      <div class="result-card" style="margin-top:16px">
+        <h3>房间累计积分（仅本房间跨轮累计，无全局排行）</h3>
+        ${standRows}
+      </div>
+      <p class="muted" style="font-size:12px;margin-top:10px">锁定版本：${escapeHtml(ver.bankVersion || '-')} · ${escapeHtml(ver.schemaVersion || '-')} · ${escapeHtml(ver.promptVersion || '-')} · ${escapeHtml(ver.modelPolicyVersion || '-')}</p>
+    </div>` : '';
+
+  return `
+  <div class="result-shell ${state.reduceMotion ? 'reduce-motion' : ''}">
+    <div class="reveal-step"><span class="submit-badge locked">提交已锁定</span></div>
+    <h1 class="result-title">${winners.length ? (winners.length > 1 ? '并列获胜' : '本局最接近真相') : '本轮没有达到获胜线'}</h1>
+    <p class="result-sub">评分只读锁定题库 rubric：事实 / 因果 / 权重 / 核心 / 反转；同分先比核心因果覆盖，再比关键反转覆盖。</p>
+    ${introBlock}
+    ${storyBlock}
+    ${scoresBlock}
+    <div class="result-actions" style="margin-top:20px">
+      <button class="btn primary" data-action="again">再来一局</button>
+      <button class="btn" data-action="go-home">返回首页</button>
+      <button class="btn ghost" data-action="copy-recap">复制复盘</button>
+    </div>
+  </div>`;
+}
+
+function renderDissolved() {
+  return `
+  <div class="home-shell">
+    <aside class="side-nav"><div class="brand"><span class="logo">汤</span> 汤局</div></aside>
+    <main class="home-main">
+      <div class="home-card">
+        <h1 class="home-title">房间已解散</h1>
+        <p class="home-sub">该房间不能继续加入。你可以返回首页，重新创建或加入一局。</p>
+        <button class="btn primary" data-action="go-home">返回首页</button>
+      </div>
+    </main>
+  </div>`;
+}
+
+/* ====================================================================
+ * 弹层辅助
+ * ==================================================================== */
+function openPopover(html) {
+  closePopover();
+  const wrap = document.createElement('div');
+  wrap.id = 'popover-root';
+  wrap.innerHTML = `<div class="drawer-mask" data-action="close-popover"></div><div class="popover" style="position:fixed;top:60px;right:18px">${html}</div>`;
+  document.body.appendChild(wrap);
+}
+function closePopover() { const w = $('#popover-root'); if (w) w.remove(); }
+
+function copyText(text, msg) {
+  const done = () => toast(msg);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => { toast(msg); });
+  } else { done(); }
+}
+
+/* ====================================================================
+ * 事件委托与动作处理
+ * ==================================================================== */
+let draftText = '';
+
+function pushSystem(text) { state.messages.push({ id: uid('m'), type: 'system', text }); }
+
+const Actions = {
+  /* ---- 首页 / 弹窗 ---- */
+  'nav-home': () => go('home'),
+  'nav-settings': () => toast('原型未实现账号与偏好设置'),
+  'open-rules': () => openRulesModal(),
+  'open-create': () => openCreateModal(),
+  'open-join': () => openJoinModal('code'),
+  'close-modal': () => closeModal(),
+  'close-modal-bg': () => closeModal(),
+
+  'create-confirm': () => {
+    const nick = ($('#cfg-nick') || {}).value?.trim();
+    if (!nick) { $('#cfg-error').textContent = '昵称不能为空。'; return; }
+    state.me.name = nick;
+    state.me.role = 'host';
+    state.me.seat = 1; state.me.color = 'c1';
+    state.room.difficulty = $('#cfg-diff').value;
+    state.room.theme = $('#cfg-theme').value;
+    seedLobby();
+    closeModal();
+    go('lobby');
+    toast('房间准备好了，邀请朋友来喝汤');
+  },
+
+  'join-confirm': () => {
+    const code = ($('#join-code') || {}).value?.trim().toUpperCase() || '';
+    const nick = ($('#join-nick') || {}).value?.trim();
+    const res = validateInvite(code);
+    if (!res.ok) { $('#join-error').textContent = res.reason; return; }
+    if (!nick) { $('#join-error').textContent = '昵称不能为空。'; return; }
+    state.me.name = nick;
+    state.room.code = code;
+    state.room.difficulty = res.summary.difficulty;
+    state.room.theme = res.summary.theme;
+    seedLobby();
+    state.me.role = 'peer';
+    closeModal();
+    go('lobby');
+  },
+
+  /* ---- 等待房间 ---- */
+  'copy-code': () => copyText(state.room.code, '邀请码已复制'),
+  'copy-link': () => copyText(`https://tangju.example/join?code=${state.room.code}`, '邀请链接已复制（原型模拟）'),
+
+  'toggle-ready': () => { state.me.ready = !state.me.ready; render(); },
+  'back-nominate': () => {
+    if (state.me.role !== 'host') return;
+    state.phase = 'nominate'; state.votes = {}; render(); toast('已返回提名，投票已清空');
+  },
+  'nominate': (btn) => {
+    const storyId = btn.dataset.story;
+    const mine = myNomination();
+    state.candidates.forEach(c => { c.nominators = c.nominators.filter(id => id !== state.me.id); });
+    state.candidates = state.candidates.filter(c => c.nominators.length);
+    if (mine !== storyId) {
+      const existing = state.candidates.find(c => c.storyId === storyId);
+      if (existing) existing.nominators.push(state.me.id);
+      else state.candidates.push({ storyId, nominators: [state.me.id] });
+      toast('已提名这题，可撤回或改提');
+    } else {
+      toast('已撤回提名');
+    }
+    render();
+  },
+  'vote': (btn) => { state.votes[state.me.id] = btn.dataset.story; render(); },
+  'abstain': () => { state.votes[state.me.id] = 'abstain'; render(); },
+  'start-vote': () => {
+    if (state.me.role !== 'host' || onlinePlayers().length < 2) return;
+    state.phase = 'vote'; render(); toast('提名已冻结，进入投票');
+  },
+  'start-game': () => {
+    if (state.me.role !== 'host' || onlinePlayers().length < 2) return;
+    const id = pickStoryId();
+    state.lockedStory = publicStory(id);
+    seedGame();
+    state.noodleExpanded = window.innerWidth >= 1000;
+    go('game');
+  },
+
+  'open-identity': () => {
+    const occupied = occupiedColors();
+    const swatches = PLAYER_COLORS.map(c => `
+      <button class="swatch ${c.key === state.me.color ? 'active' : ''} ${occupied.has(c.key) && c.key !== state.me.color ? 'disabled' : ''}"
+        data-action="select-color" data-color="${c.key}" style="background:${c.bg}"></button>`).join('');
+    openModal(`
+      <h2>换色 / 改名</h2>
+      <p class="modal-sub">昵称非空且不超过 12 字；颜色不与其他玩家重复，黑色只属于 AI 主理人。</p>
+      <div class="field"><label>昵称</label><input id="id-nick" maxlength="12" value="${escapeHtml(state.me.name)}"></div>
+      <div class="field"><label>玩家色</label><div class="swatch-row">${swatches}</div></div>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn primary" data-action="save-identity">保存</button>
+      </div>`);
+  },
+  'select-color': (btn) => {
+    const c = PLAYER_COLORS.find(x => x.key === btn.dataset.color);
+    if (!c || btn.classList.contains('disabled')) return;
+    state.me.color = c.key;
+    Actions['open-identity']();
+  },
+  'save-identity': () => {
+    const nick = ($('#id-nick') || {}).value?.trim();
+    if (!nick) { toast('昵称不能为空'); return; }
+    if (nick.length > 12) { toast('昵称不超过 12 字'); return; }
+    state.me.name = nick;
+    closeModal(); render(); toast('身份已更新');
+  },
+
+  'leave-room': () => {
+    openModal(`
+      <h2>离开房间</h2>
+      <p class="modal-sub">离开后释放座位与颜色，并移除你的提名和票；断线状态会保留在原房间。只有房主的“解散房间”才会影响所有玩家。</p>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn danger-ghost" data-action="confirm-leave">离开房间</button>
+      </div>`);
+  },
+  'confirm-leave': () => {
+    state.candidates.forEach(c => { c.nominators = c.nominators.filter(id => id !== state.me.id); });
+    state.candidates = state.candidates.filter(c => c.nominators.length);
+    delete state.votes[state.me.id];
+    if (state.me.role === 'host') {
+      const heir = onlinePlayers().find(p => p.id !== state.me.id);
+      if (heir) { state.me.role = 'peer'; heir.role = 'host'; pushSystemMessage(`房主离开，房间移交给 ${heir.name}。`); }
+    }
+    closeModal(); go('home');
+  },
+
+  /* ---- 原型模拟：补人 / 提名 / 投票 ---- */
+  'sim-add-peer': () => {
+    const seat = freeSeat(); if (!seat) { toast('8 席已满'); return; }
+    const color = freeColor(); if (!color) return;
+    const n = state.players.length + 2;
+    state.players.push({ id: 'p' + n, name: '玩家' + n, role: 'peer', status: '在线', seat, color: color.key });
+    render();
+  },
+  'sim-fill-eight': () => {
+    while (allPlayers().length < 8) Actions['sim-add-peer']();
+    render();
+  },
+  'sim-peers-nominate': () => {
+    const pool = STORY_POOL.map(s => s.storyId);
+    state.players.forEach((p, i) => {
+      if (p.status === '离线' || p.status === '重连中') return;
+      const sid = pool[i % pool.length];
+      state.candidates.forEach(c => { if (c.storyId !== sid) c.nominators = c.nominators.filter(id => id !== p.id); });
+      let c = state.candidates.find(x => x.storyId === sid);
+      if (!c) { c = { storyId: sid, nominators: [] }; state.candidates.push(c); }
+      if (!c.nominators.includes(p.id)) c.nominators.push(p.id);
+    });
+    render();
+  },
+  'sim-peers-vote': () => {
+    state.players.forEach(p => {
+      if (p.status === '离线' || p.status === '重连中') return;
+      const c = state.candidates.find(x => x.nominators.includes(p.id));
+      state.votes[p.id] = c ? c.storyId : 'abstain';
+    });
+    render();
+  },
+
+  /* ---- 对局：标签 / 汤面 / 弹层 ---- */
+  'thread-tab': (btn) => { state.threadTab = btn.dataset.tab; render(); },
+  'board-tab': (btn) => { state.boardTab = btn.dataset.tab; render(); },
+  'clue-filter': (btn) => { state.clueFilter = btn.dataset.cat; render(); },
+  'toggle-noodle': () => { state.noodleExpanded = !state.noodleExpanded; render(); },
+  'open-noodle': () => openModal(`
+    <h2>完整汤面</h2>
+    <p class="story-text" style="margin-top:10px">${escapeHtml(activeStory().fullNoodle)}</p>
+    <div class="modal-actions"><button class="btn primary" data-action="close-modal">关闭</button></div>`),
+  'open-people': (btn) => {
+    const statusText = { '在线': '在线', '重连中': '重连中', '离线': '离线' };
+    openPopover(`<h3>玩家（${onlinePlayers().length} 在线）</h3>
+      <p class="muted" style="font-size:12px;margin:0 0 8px">${state.room.difficulty} · ${state.room.theme} · ${state.room.mode}</p>
+      ${peopleList().map(p => {
+        const s = state.submissions[p.id];
+        const badge = state.view === 'game' ? subBadge(s ? s.status : 'empty') : '';
+        return `<div class="player-row">
+        <span class="avatar" style="background:${colorBg(p.color)};color:#fff">${escapeHtml(p.name[0])}</span>
+        <div class="player-meta"><div class="player-name">${escapeHtml(p.name)}</div>
+        <div class="player-sub">${p.seat} 号席 · ${statusText[p.status] || p.status}</div></div>
+        ${badge}
+      </div>`;
+      }).join('')}`);
+  },
+  'open-menu': () => {
+    openPopover(`<h3>房间</h3>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="open-rules">查看规则</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="leave-game">离开对局</button></div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:8px 0">
+      <h3 style="font-size:12px;color:var(--text-2)">原型模拟（非真实状态）</h3>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-brief">模拟短暂断线</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-timeout">模拟重连超时</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-fault">模拟 AI 服务异常</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-hostleave">模拟房主离开并移交</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-dissolve">模拟房间已解散</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="toggle-motion">${state.reduceMotion ? '动效：已减弱' : '动效：正常'}</button></div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:8px 0">
+      <h3 style="font-size:12px;color:var(--text-2)">并发 / 关联恢复</h3>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-concurrent">三人并发提问（C/A/B 乱序回答）</button></div>
+      <div class="player-row"><button class="btn ghost sm" style="width:100%" data-action="sim-reconnect-restore">模拟重连并恢复关联</button></div>`);
+  },
+  'close-popover': () => closePopover(),
+
+  /* ---- 对局：输入分流 ---- */
+  'switch-mode': () => { inputMode = inputMode === 'discuss' ? 'question' : 'discuss'; saveDraftText(); render(); restoreDraftText(); },
+  'send': () => {
+    const ta = $('#draft-input');
+    const text = (ta?.value || '').trim();
+    if (!text) { toast('先输入内容再发送'); return; }
+    if (inputMode === 'discuss') {
+      state.messages.push({ id: uid('m'), type: 'discuss', author: state.me.id, text, replies: [] });
+      draftText = ''; render();
+      return;
+    }
+    // 重复问题合并：沿用目标 questionId，不新建问题卡，提问者进入同问名单
+    const dup = state.messages.find(m => m.type === 'question' && m.status !== 'fault' && m.text === text);
+    if (dup) {
+      if (!dup.likes.includes(state.me.id)) dup.likes.push(state.me.id);
+      toast(`相同问题已合并到 ${qidLabel(dup.qid)}，编号与引用关系不变`);
+      render(); return;
+    }
+    const qid = nextQid();
+    const msg = { id: uid('m'), type: 'question', qid, author: state.me.id, text, status: 'pending', likes: [], attempts: 0 };
+    state.messages.push(msg);
+    state.counters.questions++;
+    draftText = ''; render();
+    setTimeout(() => answerQuestion(qid, text), 1200);
+  },
+
+  /* ---- 消息操作 ---- */
+  'same-ask': (btn) => {
+    const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+    const i = m.likes.indexOf(state.me.id);
+    if (i >= 0) m.likes.splice(i, 1); else m.likes.push(state.me.id);
+    render();
+  },
+  'to-clue': (btn) => {
+    const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+    openClueModal(m);
+  },
+  'to-hyp': (btn) => {
+    const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+    openHypModal(m.text, m.author);
+  },
+  'reply-msg': (btn) => {
+    const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+    openModal(`
+      <h2>回复</h2>
+      <div class="field"><textarea id="reply-text" placeholder="输入回复内容…"></textarea></div>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn primary" data-action="confirm-reply" data-id="${m.id}">发送回复</button>
+      </div>`);
+  },
+  'confirm-reply': (btn) => {
+    const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+    const text = ($('#reply-text') || {}).value?.trim();
+    if (!text) return;
+    m.replies = m.replies || [];
+    m.replies.push({ author: state.me.id, text });
+    closeModal(); render();
+  },
+  'retry-question': (btn) => {
+    const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+    // 故障重试：不换 questionId、不新增问题卡，attempts 累加；重复结果受 attachAnswer 去重保护
+    m.status = 'pending'; m.attempts = (m.attempts || 1) + 1;
+    render();
+    setTimeout(() => answerQuestion(m.qid, m.text), 1000);
+  },
+  'locate': (btn) => { locateQuestion(btn.dataset.qid); },
+  'locate-question': (btn) => { locateQuestion(btn.dataset.qid); },
+  'toggle-ref': (btn) => {
+    const a = state.messages.find(x => x.id === btn.dataset.aid); if (!a) return;
+    a.refOpen = !a.refOpen; render();
+  },
+
+  /* ---- 推理板操作 ---- */
+  'clue-source': (btn) => {
+    const c = state.clues.find(x => x.id === btn.dataset.id); if (!c) return;
+    if (c.qid) locateQuestion(c.qid); else toast(`整理人 ${c.by}`);
+  },
+  'clue-rename': (btn) => {
+    const c = state.clues.find(x => x.id === btn.dataset.id); if (!c) return;
+    openModal(`
+      <h2>修改线索标题</h2>
+      <div class="field"><input type="text" id="rename-title" value="${escapeHtml(c.title)}"></div>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn primary" data-action="confirm-rename" data-id="${c.id}">保存</button>
+      </div>`);
+  },
+  'confirm-rename': (btn) => {
+    const c = state.clues.find(x => x.id === btn.dataset.id); if (!c) return;
+    c.title = ($('#rename-title') || {}).value?.trim() || c.title;
+    closeModal(); render();
+  },
+  'clue-remove': (btn) => {
+    state.clues = state.clues.filter(x => x.id !== btn.dataset.id);
+    render();
+  },
+  'hyp-edit': (btn) => {
+    const h = state.hypotheses.find(x => x.id === btn.dataset.id); if (!h) return;
+    openModal(`
+      <h2>补充假设</h2>
+      <div class="field"><textarea id="hyp-text">${escapeHtml(h.title)}</textarea></div>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn primary" data-action="confirm-hyp-edit" data-id="${h.id}">保存</button>
+      </div>`);
+  },
+  'confirm-hyp-edit': (btn) => {
+    const h = state.hypotheses.find(x => x.id === btn.dataset.id); if (!h) return;
+    h.title = ($('#hyp-text') || {}).value?.trim() || h.title;
+    closeModal(); render();
+  },
+  'hyp-verify': (btn) => {
+    const h = state.hypotheses.find(x => x.id === btn.dataset.id); if (!h) return;
+    h.status = h.status === '待验证' ? '已验证' : '待验证';
+    render();
+  },
+  'hyp-remove': (btn) => {
+    state.hypotheses = state.hypotheses.filter(x => x.id !== btn.dataset.id);
+    render();
+  },
+  'add-hyp': () => openHypModal('', state.me.id),
+
+  /* ---- 抽屉 ---- */
+  'open-board': () => { state.drawer = 'board'; render(); },
+  'close-drawer': () => { state.drawer = null; render(); restoreThreadScroll(); },
+  'collapse-board': () => { state.boardAside = false; render(); },
+
+  /* ---- 提示 ---- */
+  'open-hint': () => openHintModal(),
+  'initiate-hint': () => {
+    state.hintInitiated = true;
+    state.hintVotes = [state.me.id];
+    openHintModal();
+    const online = onlinePlayers();
+    const threshold = online.length === 2 ? 2 : Math.floor(online.length / 2) + 1;
+    state.players.forEach((p, i) => {
+      setTimeout(() => {
+        if (state.hints[0].public) return;
+        if (p.status !== '离线' && p.status !== '重连中' && !state.hintVotes.includes(p.id)) state.hintVotes.push(p.id);
+        if (state.hintVotes.length >= threshold) {
+          state.hints[0].public = true; state.counters.hints++;
+          pushSystemMessage('公共提示已公开：可先探索人物关系与时间差。');
+        }
+        openHintModal(); render();
+      }, 900 * (i + 1));
+    });
+  },
+  'withdraw-hint': () => { state.hintInitiated = false; state.hintVotes = []; openHintModal(); },
+
+  /* ---- 个人最终提交 ---- */
+  'open-draft': () => { mySub(); state.drawer = 'draft'; render(); },
+  'save-private': () => {
+    readDraftForm();
+    const mine = mySub();
+    mine.draft = JSON.parse(JSON.stringify(state.draft));
+    if (mine.status === 'empty') mine.status = 'empty';
+    toast('私人草稿已保存（揭晓前仅你可见）');
+    mountDraftDrawer();
+  },
+  'submit-lock': () => {
+    readDraftForm();
+    const mine = mySub();
+    mine.draft = JSON.parse(JSON.stringify(state.draft));
+    mine.status = 'locked';
+    state.counters.submissions++;
+    toast('已锁定提交，揭晓前不可修改');
+    mountDraftDrawer();
+  },
+  'skip-submit': () => {
+    const mine = mySub();
+    mine.status = 'skip';
+    toast('已选择本轮不提交');
+    mountDraftDrawer();
+  },
+  'pick-ref': () => {
+    if (!state.clues.length) { toast('还没有已确认线索'); return; }
+    openModal(`
+      <h2>选择引用线索</h2>
+      <div class="ref-pick-list">
+        ${state.clues.map(c => `<label class="ref-pick-item">
+          <input type="checkbox" value="${c.id}" ${state.draft.refs.includes(c.id) ? 'checked' : ''}>
+          <span><span class="cat-tag">${escapeHtml(c.cat)}</span>${escapeHtml(c.title)}</span>
+        </label>`).join('')}
+      </div>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn primary" data-action="confirm-ref">完成</button>
+      </div>`);
+  },
+  'confirm-ref': () => {
+    state.draft.refs = $$('#modal-root input:checked').map(i => i.value);
+    closeModal(); mountDraftDrawer();
+  },
+  'reveal-result': () => {
+    if (!allOnlineResolved()) { toast('仍有在线玩家未锁定或明确不提交'); return; }
+    computeResult();
+    state.drawer = null;
+    go('result');
+  },
+  'skip-intro': () => { state.introSkipped = true; state.revealStage = 'story'; render(); },
+  'next-step': () => {
+    state.revealStage = state.revealStage === 'intro' ? 'story' : 'scores';
+    render();
+  },
+
+  /* ---- 异常 ---- */
+  'clear-fault': () => { state.faultBanner = false; render(); },
+  'leave-game': () => {
+    closePopover();
+    openModal(`
+      <h2>离开对局</h2>
+      <p class="modal-sub">房间仍会继续，可通过原邀请链接重连。进度保留在原房间。</p>
+      <div class="modal-actions">
+        <button class="btn" data-action="close-modal">取消</button>
+        <button class="btn danger-ghost" data-action="go-home">返回首页</button>
+      </div>`);
+  },
+  'sim-brief': () => {
+    closePopover(); takeSnapshot(); state.reconnect = 'brief'; render();
+    setTimeout(() => { restoreSnapshot(); state.reconnect = null; render(); }, 3000);
+  },
+  'sim-timeout': () => { closePopover(); takeSnapshot(); state.reconnect = 'timeout'; render(); },
+  'retry-reconnect': () => { restoreSnapshot(); state.reconnect = null; render(); toast('已恢复连接，问题编号与回答引用已从房间状态重建'); },
+  'sim-reconnect-restore': () => {
+    closePopover(); takeSnapshot(); restoreSnapshot(); render();
+    toast('已模拟重连：从房间快照重建编号、原文、同问与回答引用');
+  },
+  'sim-concurrent': () => {
+    closePopover();
+    // A=小汤(p2) B=阿洛(p3) C=北河(p4) 几乎同时提问；AI 严格按 C/A/B 乱序完成
+    const trio = [
+      { author: 'p2', text: '他是主动结束自己生命的吗' },
+      { author: 'p3', text: '他当时得了重病吗' },
+      { author: 'p4', text: '他们曾经在海上遇难过吗' }
+    ];
+    const qids = trio.map(t => {
+      const qid = nextQid();
+      state.messages.push({ id: uid('m'), type: 'question', qid, author: t.author, text: t.text, status: 'pending', likes: [], attempts: 0 });
+      state.counters.questions++;
+      return qid;
+    });
+    const order = [2, 0, 1];            // C, A, B 的消息下标
+    const delays = [400, 900, 1400];    // 完成顺序对应的延迟
+    order.forEach((src, i) => setTimeout(() => answerQuestion(qids[src], trio[src].text), delays[i]));
+    render();
+    toast('A/B/C 已同时提问，AI 将按 C/A/B 顺序返回');
+  },
+  'sim-fault': () => { closePopover(); state.faultBanner = true; render(); toast('已模拟主持人故障，讨论与线索仍可用'); },
+  'sim-hostleave': () => {
+    closePopover();
+    const heir = onlinePlayers().find(p => p.id !== state.me.id);
+    if (heir) { state.me.role = 'peer'; heir.role = 'host'; pushSystemMessage(`房主离开，房间移交给 ${heir.name}。`); }
+    render();
+  },
+  'sim-dissolve': () => { closePopover(); state.roomScores = {}; go('dissolved'); },
+  'toggle-motion': () => { state.reduceMotion = !state.reduceMotion; document.body.classList.toggle('reduce-motion', state.reduceMotion); closePopover(); render(); },
+
+  /* ---- 结算 ---- */
+  'again': () => {
+    // 保留成员 / 座位 / 颜色 / 昵称 / 房间筛选 / 房间积分；清空候选、票、提交、提示与本局进度
+    const keepScores = state.roomScores;
+    const members = allPlayers().map(p => ({ id: p.id, name: p.name, role: p.id === state.me.id ? 'host' : p.role, status: p.status, seat: p.seat, color: p.color }));
+    state.me = members[0] || state.me;
+    state.players = members.slice(1);
+    state.roomScores = keepScores;
+    state.phase = 'nominate';
+    state.candidates = []; state.votes = {};
+    state.lockedStory = null; state.submissions = {};
+    state.messages = []; state.clues = []; state.hypotheses = [];
+    state.draft = { event: '', people: '', motive: '', twist: '', refs: [] };
+    state.hintInitiated = false; state.hintVotes = []; state.hints = [{ level: 1, unlocked: false, public: false }, { level: 2, unlocked: false, public: false }, { level: 3, unlocked: false, public: false }];
+    state.result = null; state.drawer = null; state.puzzleError = false;
+    state.revealStage = 'intro'; state.introSkipped = false;
+    state.elapsedSec = 0; state.startedAt = Date.now();
+    go('lobby');
+  },
+  'go-home': () => go('home'),
+  'copy-recap': () => {
+    const story = activeStory();
+    const pub = (state.result?.rows || []).filter(r => r.draft).map(r => `${r.name}：${[r.draft.event, r.draft.people, r.draft.motive, r.draft.twist].filter(Boolean).join('；')}（${r.score} 分）`).join('\n');
+    const text = `【汤面】${story.noodle}\n【汤底】${story.answer}\n【关键路径】\n${story.path.map((p,i)=>`${i+1}. ${p}`).join('\n')}${pub ? `\n【已公开个人提交】\n${pub}` : ''}`;
+    copyText(text, '复盘已复制（不含未提交草稿）');
+  }
+};
+
+function answerQuestion(qid, text) {
+  const q = findQuestion(qid);
+  if (!q) return;
+  const ans = mockAnswer(text);
+  // 关联只按 qid；已存在回答卡时（迟到 / 重复结果）不再生成第二条
+  attachAnswer(qid, ans);
+  render();
+}
+
+function openClueModal(m) {
+  openModal(`
+    <h2>记为线索</h2>
+    <p class="modal-sub">已确认线索只来自已公开的 AI 问答；“无法确定”不能记为事实。</p>
+    <div class="field"><label>分类</label>
+      <select id="clue-cat">${['人物','时间','地点','动机','手法','其他'].map(c => `<option>${c}</option>`).join('')}</select></div>
+    <div class="field"><label>标题</label><input type="text" id="clue-title" value="${escapeHtml(m.text)}"></div>
+    <div class="modal-actions">
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn primary" data-action="confirm-clue" data-id="${m.id}">加入推理板</button>
+    </div>`);
+}
+function confirmClue(btn) {
+  const m = state.messages.find(x => x.id === btn.dataset.id); if (!m) return;
+  const cat = $('#clue-cat').value;
+  const title = ($('#clue-title') || {}).value?.trim() || m.text;
+  state.clues.push({ id: uid('c'), cat, title, qid: m.qid, by: state.me.name });
+  state.counters.clues++;
+  pushSystemMessage(`${state.me.name}将 ${qidLabel(m.qid)} 整理为“${cat}”线索。`);
+  closeModal(); render();
+}
+
+function openHypModal(prefill, authorId) {
+  openModal(`
+    <h2>记为假设</h2>
+    <p class="modal-sub">假设来自玩家推测，进入独立页签，可后续补充或验证。</p>
+    <div class="field"><label>分类</label>
+      <select id="hyp-cat">${['人物','时间','地点','动机','手法','其他'].map(c => `<option>${c}</option>`).join('')}</select></div>
+    <div class="field"><label>假设内容</label><textarea id="hyp-title">${escapeHtml(prefill || '')}</textarea></div>
+    <div class="modal-actions">
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn primary" data-action="confirm-hyp">加入推理板</button>
+    </div>`);
+}
+function confirmHyp() {
+  const cat = $('#hyp-cat').value;
+  const title = ($('#hyp-title') || {}).value?.trim();
+  if (!title) { toast('假设内容不能为空'); return; }
+  state.hypotheses.push({ id: uid('h'), cat, title, status: '待验证', by: state.me.name });
+  closeModal(); render();
+}
+
+function pushSystemMessage(text) { pushSystem(text); }
+
+/* ---------- 草稿与滚动位置保留 ---------- */
+function saveDraftText() { draftText = ($('#draft-input') || {}).value || ''; }
+function restoreDraftText() { const ta = $('#draft-input'); if (ta) ta.value = draftText; }
+function restoreThreadScroll() {
+  const sc = $('#thread-scroll');
+  if (sc) sc.scrollTop = boardScrollTop;
+}
+
+function go(view) {
+  state.view = view;
+  closeModal(); closePopover();
+  if (view !== 'game') state.drawer = null;
+  render();
+}
+
+/* ---------- 全局委托 ---------- */
+/* 邀请码输入即校验（原型模拟分支） */
+document.addEventListener('input', (e) => {
+  if (e.target && e.target.id === 'join-code') {
+    const res = validateInvite(e.target.value.trim().toUpperCase());
+    const summary = $('#join-summary'), err = $('#join-error');
+    if (res.ok) {
+      err.textContent = '';
+      summary.innerHTML = `<div class="ref-block" style="margin-top:10px">房间摘要：${res.summary.people} 人 · ${res.summary.difficulty} · ${res.summary.theme} · ${res.summary.status}</div>`;
+    } else {
+      summary.innerHTML = '';
+      if (e.target.value.trim()) err.textContent = res.reason; else err.textContent = '';
+    }
+  }
+});
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const action = btn.dataset.action;
+  if (action === 'close-modal-bg') { if (e.target.classList && e.target.classList.contains('overlay')) closeModal(); return; }
+  if (Actions[action]) { Actions[action](btn); return; }
+  if (action === 'confirm-clue') { confirmClue(btn); return; }
+  if (action === 'confirm-hyp') { confirmHyp(); return; }
+});
+
+/* ---------- 初始化 ---------- */
+seedLobby();
+render();
+</script>
+</body>
+</html>

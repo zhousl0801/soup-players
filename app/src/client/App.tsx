@@ -1,0 +1,592 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  PLAYER_COLORS,
+  type ClientToServerEvents,
+  type ColorId,
+  type JoinResult,
+  type RoomSnapshot,
+} from '../shared/contracts';
+import { clearSession, commandId, CommandError, emitCommand, joinRoom, loadSession, socket } from './api';
+import { CommandContext } from './command-context';
+import { ClaudeMark, MemberAvatar } from './components/Claude';
+import { Home } from './components/Home';
+import { Lobby } from './components/Lobby';
+import { Game } from './components/Game';
+import { Result } from './components/Result';
+import { useFocusTrap } from './use-focus-trap';
+
+const STALE_SESSION_CODES = new Set(['INVALID_SESSION', 'ROOM_NOT_FOUND', 'ROOM_DISSOLVED']);
+
+function SidebarToggleIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <line x1="9" y1="4" x2="9" y2="20" />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" aria-hidden="true">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </svg>
+  );
+}
+
+function MenuIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+      <line x1="4" y1="7" x2="20" y2="7" />
+      <line x1="4" y1="12" x2="20" y2="12" />
+      <line x1="4" y1="17" x2="20" y2="17" />
+    </svg>
+  );
+}
+
+function CopyIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
+
+function CloseIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+      <line x1="6" y1="6" x2="18" y2="18" />
+      <line x1="18" y1="6" x2="6" y2="18" />
+    </svg>
+  );
+}
+
+export function App() {
+  const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
+  const [connected, setConnected] = useState(socket.connected);
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(() => localStorage.getItem('soup:reduce-motion') === 'true');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [localNickname, setLocalNickname] = useState(() => localStorage.getItem('soup:nickname') ?? '山林');
+  const [editNickname, setEditNickname] = useState('');
+  const [editColor, setEditColor] = useState<ColorId>('c1');
+  const [homeResetNonce, setHomeResetNonce] = useState(0);
+  const [autoResuming, setAutoResuming] = useState(false);
+  const [homeBusy, setHomeBusy] = useState(false);
+  const resuming = useRef<Promise<void> | null>(null);
+  const autoResumingRef = useRef(false);
+  const manualJoinRef = useRef(false);
+  const snapshotRef = useRef<RoomSnapshot | null>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const mobileCloseRef = useRef<HTMLButtonElement>(null);
+  const settingsDialogRef = useRef<HTMLDivElement>(null);
+  const settingsCloseRef = useRef<HTMLButtonElement>(null);
+  const copyTimer = useRef<number | null>(null);
+
+  snapshotRef.current = snapshot;
+
+  const me = snapshot?.players.find((player) => player.id === snapshot.meId) ?? null;
+
+  useEffect(() => {
+    document.documentElement.dataset.reduceMotion = String(reduceMotion);
+    localStorage.setItem('soup:reduce-motion', String(reduceMotion));
+  }, [reduceMotion]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
+
+  useFocusTrap(mobileMenuOpen && !settingsOpen, sidebarRef, mobileCloseRef, () => setMobileMenuOpen(false));
+  useFocusTrap(settingsOpen, settingsDialogRef, settingsCloseRef, () => setSettingsOpen(false));
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const media = window.matchMedia('(min-width: 768px)');
+    const onChange = () => {
+      if (media.matches) setMobileMenuOpen(false);
+    };
+    onChange();
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, [mobileMenuOpen]);
+
+  const onJoined = useCallback((result: JoinResult) => {
+    snapshotRef.current = result.snapshot;
+    setSnapshot(result.snapshot);
+    setMessage('');
+    setMobileMenuOpen(false);
+    const joinedMe = result.snapshot.players.find((player) => player.id === result.snapshot.meId);
+    if (joinedMe) setLocalNickname(joinedMe.nickname);
+    const url = new URL(location.href);
+    url.searchParams.set('room', result.roomCode);
+    history.replaceState({}, '', url);
+  }, []);
+
+  const setAutoResumeActive = useCallback((active: boolean) => {
+    autoResumingRef.current = active;
+    setAutoResuming(active);
+  }, []);
+
+  useEffect(() => {
+    const onSnapshot = (next: RoomSnapshot) => {
+      if (!snapshotRef.current || snapshotRef.current.code !== next.code) return;
+      snapshotRef.current = next;
+      setSnapshot(next);
+    };
+    const onConnect = () => {
+      setConnected(true);
+      const code = new URLSearchParams(location.search).get('room')?.trim().toUpperCase();
+      if (!code || resuming.current || manualJoinRef.current) {
+        if (!resuming.current) setAutoResumeActive(false);
+        return;
+      }
+      const session = loadSession(code);
+      if (!session) {
+        setAutoResumeActive(false);
+        return;
+      }
+      setAutoResumeActive(true);
+      const pending = joinRoom('room:resume', { code, token: session.token, commandId: commandId() })
+        .then(onJoined)
+        .catch((error: unknown) => {
+          const reason = error instanceof Error ? error.message : '连接失败';
+          if (error instanceof CommandError && STALE_SESSION_CODES.has(error.code)) clearSession(code);
+          snapshotRef.current = null;
+          setSnapshot(null);
+          if (socket.connected) socket.disconnect();
+          setMessage(`恢复会话失败：${reason}`);
+        })
+        .finally(() => {
+          resuming.current = null;
+          setAutoResumeActive(false);
+        });
+      resuming.current = pending;
+    };
+    const onDisconnect = () => setConnected(false);
+    const onConnectError = (error: Error) => {
+      setConnected(false);
+      if (!resuming.current) setAutoResumeActive(false);
+      if (error.message === 'ACCESS_REQUIRED') {
+        snapshotRef.current = null;
+        setSnapshot(null);
+        setMessage('访问口令缺失或已失效，请重新输入');
+      }
+    };
+    socket.on('room:snapshot', onSnapshot);
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
+    const initialCode = new URLSearchParams(location.search).get('room')?.trim().toUpperCase();
+    if (!socket.connected && initialCode && loadSession(initialCode)) {
+      setAutoResumeActive(true);
+      socket.connect();
+    }
+    if (socket.connected) onConnect();
+    return () => {
+      socket.off('room:snapshot', onSnapshot);
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
+    };
+  }, [onJoined, setAutoResumeActive]);
+
+  const run = useCallback(async (event: keyof ClientToServerEvents, payload: unknown = {}) => {
+    setBusy(true);
+    try {
+      const body = typeof payload === 'object' && payload !== null
+        ? { ...payload, commandId: (payload as { commandId?: string }).commandId ?? commandId() }
+        : payload;
+      await emitCommand(event, body);
+      setMessage('');
+      return true;
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '操作失败，请重试');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const startNewHomeSession = useCallback(() => {
+    if (resuming.current || autoResumingRef.current || manualJoinRef.current) return;
+    if (!snapshotRef.current && socket.connected) socket.disconnect();
+    snapshotRef.current = null;
+    setSnapshot(null);
+    setMessage('');
+    setMobileMenuOpen(false);
+    setSettingsOpen(false);
+    setHomeResetNonce((value) => value + 1);
+    const url = new URL(location.href);
+    url.searchParams.delete('room');
+    history.replaceState({}, '', url);
+  }, []);
+
+  const resetToHome = useCallback((codeToClear?: string) => {
+    if (codeToClear) clearSession(codeToClear);
+    startNewHomeSession();
+  }, [startNewHomeSession]);
+
+  const leaveRoom = useCallback(() => {
+    if (!snapshot) {
+      startNewHomeSession();
+      return;
+    }
+    const code = snapshot.code;
+    const shouldClear = snapshot.phase === 'lobby' || snapshot.phase === 'dissolved';
+    if (snapshot.phase === 'dissolved' && !socket.connected) {
+      resetToHome(code);
+      return;
+    }
+    void run('room:leave').then((ok) => {
+      if (!ok) {
+        if (snapshot.phase === 'dissolved') resetToHome(code);
+        return;
+      }
+      if (shouldClear) clearSession(code);
+      snapshotRef.current = null;
+      setSnapshot(null);
+      setMobileMenuOpen(false);
+      setSettingsOpen(false);
+      const url = new URL(location.href);
+      url.searchParams.delete('room');
+      history.replaceState({}, '', url);
+    });
+  }, [snapshot, run, resetToHome]);
+
+  function openSettings(): void {
+    setEditNickname(me?.nickname ?? localNickname);
+    setEditColor(me?.color ?? 'c1');
+    setSettingsOpen(true);
+    setMobileMenuOpen(false);
+  }
+
+  async function saveSettings(): Promise<void> {
+    const trimmed = editNickname.trim();
+    if (!trimmed) {
+      setMessage('请先填写昵称');
+      return;
+    }
+    if (snapshot?.phase === 'lobby' && me) {
+      const ok = await run('player:identity', { nickname: trimmed, color: editColor });
+      if (ok) {
+        setLocalNickname(trimmed);
+        localStorage.setItem('soup:nickname', trimmed);
+        setSettingsOpen(false);
+      }
+      return;
+    }
+    if (!snapshot) {
+      setLocalNickname(trimmed);
+      localStorage.setItem('soup:nickname', trimmed);
+      setSettingsOpen(false);
+    }
+  }
+
+  async function copyInviteLink(): Promise<void> {
+    if (!snapshot) return;
+    const url = new URL(location.href);
+    url.searchParams.set('room', snapshot.code);
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      setCopied(true);
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setMessage(`邀请链接：${url.toString()}`);
+    }
+  }
+
+  const displayName = me?.nickname ?? localNickname;
+  const displayColor = me?.color ?? '#7C8B74';
+  const sortedPlayers = snapshot ? snapshot.players.slice().sort((a, b) => a.seat - b.seat) : [];
+  const inActiveRoom = Boolean(snapshot && snapshot.phase !== 'dissolved');
+
+  let content = (
+    <Home
+      onJoined={onJoined}
+      onError={setMessage}
+      nicknameValue={localNickname}
+      onNicknameChange={setLocalNickname}
+      manualJoinRef={manualJoinRef}
+      autoResumeRef={resuming}
+      snapshotRef={snapshotRef}
+      resetNonce={homeResetNonce}
+      onBusyChange={setHomeBusy}
+    />
+  );
+  if (snapshot?.phase === 'lobby') content = <Lobby snapshot={snapshot} />;
+  if (snapshot?.phase === 'game') {
+    content = (
+      <Game
+        snapshot={snapshot}
+        onLeave={leaveRoom}
+        onOpenSidebar={() => setMobileMenuOpen(true)}
+      />
+    );
+  }
+  if (snapshot?.phase === 'result') content = <Result snapshot={snapshot} onLeave={leaveRoom} />;
+  if (snapshot?.phase === 'dissolved') {
+    content = (
+      <main className="center-state">
+        <ClaudeMark size={36} />
+        <h1>房间已解散</h1>
+        <p>该房间已解散，累计积分已清空。</p>
+        <button className="btn primary" onClick={leaveRoom}>返回首页</button>
+      </main>
+    );
+  }
+
+  return (
+    <CommandContext.Provider value={{ run, busy }}>
+      <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${mobileMenuOpen ? 'mobile-menu-open' : ''}`}>
+        {mobileMenuOpen && (
+          <div className="sidebar-backdrop" onClick={() => setMobileMenuOpen(false)} aria-hidden="true" />
+        )}
+
+        <aside
+          ref={sidebarRef}
+          className="app-sidebar"
+          role={mobileMenuOpen ? 'dialog' : undefined}
+          aria-modal={mobileMenuOpen ? true : undefined}
+          aria-label="侧栏导航"
+        >
+          <div className="sidebar-top">
+            <div className="sidebar-brand">
+              <ClaudeMark size={22} />
+              <span className="sidebar-brand-name">Claude</span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn sidebar-collapse-btn"
+              onClick={() => setSidebarCollapsed((value) => !value)}
+              aria-label={sidebarCollapsed ? '展开侧栏' : '折叠侧栏'}
+              title={sidebarCollapsed ? '展开侧栏' : '折叠侧栏'}
+            >
+              <SidebarToggleIcon />
+            </button>
+            <button
+              ref={mobileCloseRef}
+              type="button"
+              className="icon-btn sidebar-mobile-close"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="关闭侧栏"
+            >
+              <CloseIcon />
+            </button>
+          </div>
+
+          {!inActiveRoom && (
+            <button
+              type="button"
+              className="sidebar-new-chat"
+              disabled={busy || autoResuming || homeBusy}
+              onClick={() => {
+                if (snapshot?.phase === 'dissolved') leaveRoom();
+                else startNewHomeSession();
+              }}
+              title="新建会话"
+            >
+              <span className="sidebar-new-icon"><PlusIcon /></span>
+              <span className="sidebar-label">新建会话</span>
+            </button>
+          )}
+
+          {inActiveRoom && snapshot && (
+            <div className="sidebar-room-section">
+              <div className="sidebar-room-card">
+                <div className="sidebar-room-row">
+                  <span className="sidebar-section-title">房间</span>
+                  <code className="sidebar-room-code">{snapshot.code}</code>
+                </div>
+                <button
+                  type="button"
+                  className="sidebar-copy-btn"
+                  onClick={() => void copyInviteLink()}
+                >
+                  {copied ? <CheckIcon /> : <CopyIcon />}
+                  <span>{copied ? '已复制邀请链接' : '复制邀请链接'}</span>
+                </button>
+              </div>
+
+              <div className="sidebar-members">
+                <div className="sidebar-section-header">
+                  <span className="sidebar-section-title">成员 {snapshot.players.length}/8</span>
+                </div>
+                <ul className="sidebar-member-list">
+                  {sortedPlayers.map((player) => (
+                    <li className="sidebar-member-item" key={player.id}>
+                      <MemberAvatar name={player.nickname} color={player.color} online={player.online} size="sm" />
+                      <span className="sidebar-member-name">
+                        {player.nickname}
+                        {player.id === snapshot.meId && <span className="sidebar-me-tag">我</span>}
+                      </span>
+                      {player.isHost && <span className="sidebar-host-tag">房主</span>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <button
+                type="button"
+                className="sidebar-leave-btn"
+                disabled={busy}
+                onClick={leaveRoom}
+              >
+                离开会话
+              </button>
+            </div>
+          )}
+
+          <div className="sidebar-spacer" />
+
+          <div className="sidebar-footer">
+            <button
+              type="button"
+              className="sidebar-profile-btn"
+              onClick={openSettings}
+              aria-label="个人设置"
+              title="个人设置"
+            >
+              <MemberAvatar name={displayName} color={displayColor} size="sm" />
+              <span className="sidebar-profile-info">
+                <span className="sidebar-profile-name">{displayName}</span>
+                <span className="sidebar-profile-sub">设置</span>
+              </span>
+            </button>
+          </div>
+        </aside>
+
+        <div className={`app-main ${snapshot?.phase === 'game' ? 'is-game' : ''}`}>
+          {snapshot?.phase !== 'game' && (
+            <div className="mobile-topbar">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="打开侧栏"
+              >
+                <MenuIcon />
+              </button>
+              <div className="mobile-topbar-brand">
+                <ClaudeMark size={20} />
+                <span>Claude</span>
+              </div>
+              <span className="mobile-topbar-spacer" />
+            </div>
+          )}
+          {content}
+        </div>
+      </div>
+
+      {settingsOpen && (
+        <div className="modal-mask" onClick={() => setSettingsOpen(false)}>
+          <div
+            ref={settingsDialogRef}
+            className="settings-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 id="settings-title">设置</h2>
+              <button ref={settingsCloseRef} type="button" className="icon-btn" onClick={() => setSettingsOpen(false)} aria-label="关闭设置">
+                <CloseIcon />
+              </button>
+            </div>
+
+            <div className="settings-body">
+              {(!snapshot || snapshot.phase === 'lobby') ? (
+                <div className="settings-field">
+                  <label htmlFor="settings-nickname">昵称</label>
+                  <input
+                    id="settings-nickname"
+                    value={editNickname}
+                    maxLength={20}
+                    onChange={(event) => setEditNickname(event.target.value)}
+                    placeholder="输入昵称"
+                  />
+                </div>
+              ) : (
+                <div className="settings-field">
+                  <span className="settings-label">昵称</span>
+                  <div className="settings-readonly">{displayName}（会话进行中不可修改）</div>
+                </div>
+              )}
+
+              {snapshot?.phase === 'lobby' && me && (
+                <div className="settings-field">
+                  <span className="settings-label">头像颜色</span>
+                  <div className="swatches" aria-label="头像颜色">
+                    {PLAYER_COLORS.map((item) => {
+                      const taken = snapshot.players.some((player) => player.id !== me.id && player.color === item.id);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`swatch ${editColor === item.id ? 'selected' : ''}`}
+                          style={{ background: item.value }}
+                          disabled={taken}
+                          title={taken ? `${item.name}已被占用` : item.name}
+                          aria-label={item.name}
+                          onClick={() => setEditColor(item.id)}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="settings-toggle-row">
+                <div>
+                  <div className="settings-toggle-title">减弱动效</div>
+                  <div className="settings-toggle-desc">减少界面切换与过渡动画</div>
+                </div>
+                <button
+                  type="button"
+                  className={`toggle-pill ${reduceMotion ? 'on' : ''}`}
+                  aria-pressed={reduceMotion}
+                  onClick={() => setReduceMotion((value) => !value)}
+                >
+                  {reduceMotion ? '已减弱动效' : '减弱动效'}
+                </button>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button type="button" className="btn ghost" onClick={() => setSettingsOpen(false)}>取消</button>
+              {(!snapshot || snapshot.phase === 'lobby') && (
+                <button type="button" className="btn primary" disabled={busy} onClick={() => void saveSettings()}>保存</button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {snapshot && !connected && (
+        <div className="connection-banner" role="status">正在重连，会话记录会保留…</div>
+      )}
+      {message && (
+        <button type="button" className="toast" onClick={() => setMessage('')} aria-label="关闭提示">
+          {message}
+        </button>
+      )}
+    </CommandContext.Provider>
+  );
+}

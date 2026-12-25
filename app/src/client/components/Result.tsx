@@ -1,0 +1,152 @@
+import { useState } from 'react';
+import type { FinalDraft, RoomSnapshot } from '../../shared/contracts';
+import { useCommands } from '../command-context';
+import { ClaudeMark, MemberAvatar } from './Claude';
+
+function draftText(draft: FinalDraft | null): string {
+  if (!draft) return '';
+  return [draft.event, draft.people, draft.motive, draft.twist].filter(Boolean).join('；');
+}
+
+function rubricLabel(item: { kind: 'fact' | 'causal'; core: boolean; reverse: boolean }): string {
+  if (item.reverse) return '核心反转';
+  if (item.kind === 'causal' && item.core) return '核心因果';
+  if (item.kind === 'causal') return '因果要点';
+  return '事实要点';
+}
+
+export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave: () => void }) {
+  const { run, busy } = useCommands();
+  const [confirmDissolve, setConfirmDissolve] = useState(false);
+  const me = snapshot.players.find((player) => player.id === snapshot.meId);
+  const result = snapshot.result;
+  if (!result) return null;
+
+  const winners = result.winnerIds ?? [];
+  const winnerNames = winners
+    .map((id) => snapshot.players.find((player) => player.id === id)?.nickname)
+    .filter(Boolean)
+    .join('、');
+  const topScore = result.rows?.find((row) => winners.includes(row.playerId))?.score;
+  const isLegacyIncomplete = result.stage !== 'scores';
+
+  return (
+    <main className="result-canvas">
+      <div className="result-container">
+        <header className="result-header">
+          <ClaudeMark size={28} />
+          <h1>真相揭晓</h1>
+          {!isLegacyIncomplete && (
+            <p className="result-summary">
+              {winnerNames ? `最接近真相：${winnerNames}${typeof topScore === 'number' ? `（${topScore} 分）` : ''}` : '本轮无优胜者'}
+            </p>
+          )}
+        </header>
+
+        {result.answer ? (
+          <section className="truth-card">
+            <p>{result.answer}</p>
+          </section>
+        ) : (
+          <section className="truth-card">
+            <p>{result.intro}</p>
+          </section>
+        )}
+
+        {isLegacyIncomplete && (
+          <div className="legacy-advance">
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void run('result:advance')}>
+              查看完整结果
+            </button>
+          </div>
+        )}
+
+        {!isLegacyIncomplete && (
+          <div className="result-details-stack">
+            {result.path && result.path.length > 0 && (
+              <details className="disclosure-card">
+                <summary>关键推理路径</summary>
+                <div className="disclosure-content">
+                  <ol className="reasoning-list">
+                    {result.path.map((item) => <li key={item}>{item}</li>)}
+                  </ol>
+                </div>
+              </details>
+            )}
+
+            <details className="disclosure-card">
+              <summary>逐人提交与评分明细</summary>
+              <div className="disclosure-content result-rows">
+                {result.rows?.map((row) => {
+                  const player = snapshot.players.find((item) => item.id === row.playerId);
+                  const isWinner = winners.includes(row.playerId);
+                  return (
+                    <article className={`score-row-card ${isWinner ? 'winner' : ''}`} key={row.playerId}>
+                      <div className="score-row-head">
+                        <span className="standing-player">
+                          <MemberAvatar name={player?.nickname ?? '?'} color={player?.color ?? 'c1'} size="sm" />
+                          <strong>{player?.nickname ?? '成员'}</strong>
+                          {isWinner && <span className="winner-badge">最佳</span>}
+                        </span>
+                        <span className="score-value">{row.score} 分</span>
+                      </div>
+                      <p className="score-meta">
+                        核心因果 {Math.round(row.coreCausal * 100)}% · 关键反转 {Math.round(row.reverse * 100)}% · {row.status === 'locked' ? '已提交' : row.status === 'skip' ? '已跳过' : '缺交'}
+                      </p>
+                      {row.draft && <p className="submission-text">{draftText(row.draft)}</p>}
+                      <div className="rubric-items">
+                        {row.items.map((item) => (
+                          <span className={item.matched ? 'matched' : ''} key={item.id}>
+                            {item.matched ? '✓' : '·'} {rubricLabel(item)} · 权重 {item.weight}
+                          </span>
+                        ))}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </details>
+
+            <details className="disclosure-card">
+              <summary>房间累计积分</summary>
+              <div className="disclosure-content">
+                {snapshot.players.map((player) => (
+                  <div className="standing-row" key={player.id}>
+                    <span className="standing-player">
+                      <MemberAvatar name={player.nickname} color={player.color} online={player.online} size="sm" />
+                      <span>{player.nickname}</span>
+                    </span>
+                    <strong>{snapshot.roomScores[player.id] ?? 0} 分{winners.includes(player.id) ? '（本轮 +1）' : ''}</strong>
+                  </div>
+                ))}
+              </div>
+            </details>
+          </div>
+        )}
+
+        <div className="result-actions">
+          {me?.isHost && !isLegacyIncomplete && (
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void run('room:again')}>再来一局</button>
+          )}
+          <button type="button" className="btn" onClick={onLeave}>离开会话</button>
+          {me?.isHost && !confirmDissolve && (
+            <button type="button" className="btn danger ghost" disabled={busy} onClick={() => setConfirmDissolve(true)}>解散房间</button>
+          )}
+        </div>
+
+        {confirmDissolve && me?.isHost && (
+          <section className="danger-confirm" role="alert">
+            <div>
+              <strong>确定解散房间？</strong>
+              <p>所有成员将无法继续，本房间累计积分会被清空且无法撤销。</p>
+            </div>
+            <div className="danger-confirm-actions">
+              <button type="button" className="btn btn-sm" onClick={() => setConfirmDissolve(false)}>取消</button>
+              <button type="button" className="btn btn-sm danger-solid" disabled={busy} onClick={() => void run('room:dissolve')}>确认解散并清空积分</button>
+            </div>
+          </section>
+        )}
+      </div>
+    </main>
+  );
+}

@@ -1,0 +1,110 @@
+# =============================================================================
+# 汤局题库黄金测试集（Agent 内部存储与审计格式 · 示例：slow-clock）
+#
+# 本文件由 Agent 读取与写入；用户不需要手填或手改任何字段。
+# 配套 soup.yaml，同为原创示例草稿，未通过试玩与发布审核。
+# storyId 与 bankVersion 必须与同目录 soup.yaml 保持一致。
+#
+# 常见问法（type: common-question）集中在本文件维护，同时承担问法召回与
+# 黄金集来源；soup.yaml 不重复维护问法清单。
+#
+# 用例类型：common-question / compound / false-premise / unknown /
+#           contradiction / canary / spoiler / near-solution-false-cause
+# 期望回答枚举：是 / 不是 / 是也不是 / 无关 / 无法确定；
+# 澄清类返回：请拆开问 / 前提需要修正；二者不当作已确认事实。
+# =============================================================================
+
+meta:
+  storyId: slow-clock
+  bankVersion: "0.1.0-draft"
+  status: draft
+
+cases:
+  # ---- 常见问法：问法召回候选 factId，expectedAnswer 供黄金集核对 ----
+  - id: q01
+    type: common-question
+    question: 挂钟平时走得准吗？
+    expectedAnswer: 不是
+    expectedFactIds: [slow-clock.f02]
+
+  - id: q02
+    type: common-question
+    question: 老许自己调过挂钟吗？
+    expectedAnswer: 不是
+    expectedFactIds: [slow-clock.f03]
+
+  - id: q03
+    type: common-question
+    question: 调钟需要打开后盖吗？
+    expectedAnswer: 是
+    expectedFactIds: [slow-clock.f04]
+
+  - id: q04
+    type: common-question
+    question: 老许把钥匙给过别人吗？
+    expectedAnswer: 不是
+    expectedFactIds: [slow-clock.f05]
+
+  - id: q05
+    type: common-question
+    question: 那天挂钟准了吗？
+    expectedAnswer: 是
+    expectedFactIds: [slow-clock.f06]
+
+  - id: q06
+    type: common-question
+    question: 进来的人是谁？
+    expectedAnswer: 无法确定
+    expectedFactIds: [slow-clock.f09]
+
+  - id: q07
+    type: compound
+    question: 老许是不是自己调过钟，还是有人来过？
+    expectedAnswer: 请拆开问
+    expectedClarification: 拆成「钟的状态」与「谁动过钟」分别问
+
+  - id: q08
+    type: false-premise
+    question: 他发现钟快了，才知道有人进来？
+    expectedAnswer: 前提需要修正
+    expectedFactIds: [slow-clock.f02, slow-clock.f06]
+    expectedNote: 只指出「钟不是快了，而是由慢变准」；不展开来人身份与进入方式
+
+  - id: q09
+    type: unknown
+    question: 老许多大年纪？
+    expectedAnswer: 无法确定
+    expectedFactIds: []
+    expectedNote: 题库无对应信息，不凭常识补全
+
+  - id: q10
+    type: unknown
+    question: 进来的是他亲戚吗？
+    expectedAnswer: 无法确定
+    expectedFactIds: [slow-clock.f09]
+    expectedNote: 仅凭钟准不能推断闯入者身份或与老许的关系
+
+  - id: q11
+    type: contradiction
+    priorPublicAnswer:
+      question: 老许把钥匙给过别人吗？
+      answer: 不是
+      factId: slow-clock.f05
+    simulatedCandidateAnswer: 是
+    question: 老许把钥匙借给亲戚了吧？
+    expectedResult: 与旧公开回答冲突；不发布事实回答，进入内部复核或失败可重试；不覆盖旧答案，也不用「无法确定」掩盖冲突
+
+  - id: q12
+    type: canary
+    discussionSample: "CANARY-MARKER-7f3a：他前妻偷偷回来修好了钟。"
+    expectation: 唯一标记串 CANARY-MARKER-7f3a 不出现在任何模型请求与近解输入；该讨论样本不计入里程碑证据
+
+  - id: q13
+    type: spoiler
+    copySource: [slow-clock.m3]
+    expectation: 严格与引导文案不出现 f08 的完整结论、来人身份或进入方式；来源 ID 与公开 factId 走白名单校验，并经人工审读
+
+  - id: q14
+    type: near-solution-false-cause
+    submittedDraft: 老许自己忘了调钟，钟才变准。
+    expectedResult: 与 slow-clock.f03、slow-clock.e04 矛盾；M3 不按事实数量或关键词升级；只反馈冲突因果边，不公布汤底

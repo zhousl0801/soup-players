@@ -1,0 +1,218 @@
+# =============================================================================
+# 汤局题库内容包（Agent 内部存储与审计格式 · 示例：slow-clock）
+#
+# 本文件由 Agent 读取与写入；用户不需要手填或手改任何字段。
+# 示例 slow-clock 为原创草稿，未通过试玩与发布审核，不得进入随机池；
+# 作者与授权字段均为占位符，不代表任何真实授权或已核实权属。
+#
+# 字段口径对齐 `AI主持与近解引导设计.md` §2 与 `题库维护与内容来源方案.md` v1.2。
+# =============================================================================
+
+# ---- 版本与状态 -------------------------------------------------------------
+meta:
+  storyId: slow-clock            # 【必填】题目标识，全库唯一；修订时不变
+  schemaVersion: "1.0.0"          # 【必填】事实模型结构版本
+  bankVersion: "0.1.0-draft"      # 【必填】本题内容版本；草稿带 -draft 后缀
+  promptVersion: "1.0.0"          # 【必填】理解与评估提示词版本
+  modelPolicyVersion: "1.0.0"     # 【必填】模型版本与调用策略
+  tagSchemaVersion: "1.0.0"        # 【必填】标签字典版本
+  status: draft                   # draft / reviewed / tested / playtested / published；paused/retired 是 manifest 的可抽题状态，不回写已发布 soup
+  createdAt: "YYYY-MM-DD"         # 【必填】创建日期，占位待填
+  revisions:                      # 【必填】修订记录；首次草稿先记一条
+    - version: "0.1.0-draft"
+      at: "YYYY-MM-DD"
+      note: 初始草稿占位，尚未审核与试玩
+
+# ---- 多维标签 ---------------------------------------------------------------
+tags:
+  theme: 悬疑                     # 温情 / 悬疑 / 惊悚 / 搞笑
+  mechanism:                      # 内部筛选与复盘用，开局前不展示
+    primary: 异常状态／日常物品
+    secondary: null
+  difficulty:
+    editorInitial: 新手           # 新手 / 进阶 / 困难（初评标签；首版不设实测校准档）
+  duration:
+    estimated: "10～15 分钟"      # 编辑估计区间，建议目标；不回填实测时长
+  playerFit:                     # 声明本题适配的人数档；不要求适配全部 2～8 人
+    "2-3": 适合                   # 适合 / 一般 / 偏难
+    "4-6": 适合
+    "7-8": 一般
+  content:
+    intensity: 温和               # 温和 / 轻度惊悚 / 较强冲击（整体强度）
+    warnings: []                  # 血腥 / 殡葬 / 自杀相关 / 暴力 / 歧视风险 等；无预警留空数组
+  styleFit:
+    guide: 引导友好               # 默认引导风格；MVP 必需
+    strict: 严格可玩              # 可选字段；不作为内部首轮 MVP 门槛
+
+# ---- 题面与汤底（汤底为内部信息，仅结算公开；问答上下文不放入汤底自由文本） ----
+story:
+  surface: "独居的老许家里有一只机械挂钟，总是慢五分钟，他从不调整。一天回家，他发现挂钟一分不差，立刻意识到有人进过屋子。"
+  solution: "挂钟只能打开后盖手动校时；老许没有调过，也没把钥匙交给别人；来人打开后盖校准了挂钟。"
+
+# ---- 实体 -------------------------------------------------------------------
+entities:
+  - id: xu
+    name: 老许
+  - id: clock
+    name: 机械挂钟
+  - id: visitor
+    name: 来人（身份未知）
+  - id: back-cover
+    name: 挂钟后盖
+  - id: key
+    name: 钥匙
+
+# ---- 事实 factId 题内唯一，形如 ${storyId}.fNN；内部溯源用，不下发客户端 ----
+facts:
+  - factId: slow-clock.f01
+    type: 人物                    # 人物 / 时间 / 地点 / 动机 / 手法 / 其他 / 因果
+    statement: 老许独居。
+    entities: [xu]
+  - factId: slow-clock.f02
+    type: 其他
+    statement: 机械挂钟平时总是慢五分钟。
+    entities: [clock]
+  - factId: slow-clock.f03
+    type: 人物
+    statement: 老许从不调整挂钟。
+    entities: [xu, clock]
+  - factId: slow-clock.f04
+    type: 手法
+    statement: 挂钟只能打开后盖手动校时。
+    entities: [clock, back-cover]
+  - factId: slow-clock.f05
+    type: 人物关系
+    statement: 老许没有把钥匙交给别人。
+    entities: [xu, key]
+  - factId: slow-clock.f06
+    type: 其他
+    statement: 那天回家时，挂钟一分不差。
+    entities: [xu, clock]
+  - factId: slow-clock.f07
+    type: 因果
+    statement: 有人进入过屋子。
+    entities: [xu, visitor]
+  - factId: slow-clock.f08
+    type: 手法
+    statement: 来人打开后盖校准了挂钟。
+    entities: [visitor, clock, back-cover]
+  - factId: slow-clock.f09
+    type: 人物关系
+    statement: 闯入者的身份在本题中未知。
+    entities: [visitor]
+
+# ---- 因果边：两端必须引用已存在的 factId ----
+edges:
+  - edgeId: slow-clock.e01
+    from: slow-clock.f02
+    to: slow-clock.f06
+    description: 平时慢五分钟，当天却一分不差，状态发生变化。
+  - edgeId: slow-clock.e02
+    from: slow-clock.f06
+    to: slow-clock.f07
+    description: 钟被校时且老许未动过，推出有人进过屋子。
+  - edgeId: slow-clock.e03
+    from: slow-clock.f04
+    to: slow-clock.f08
+    description: 校时必须打开后盖操作。
+  - edgeId: slow-clock.e04
+    from: slow-clock.f03
+    to: slow-clock.f08
+    description: 校时的人不是老许本人。
+  - edgeId: slow-clock.e05
+    from: slow-clock.f05
+    to: slow-clock.f07
+    description: 钥匙未外借；进入方式与身份本题不展开。
+  - edgeId: slow-clock.e06
+    from: slow-clock.f08
+    to: slow-clock.f07
+    description: 来人开后盖校时，证明有人进入过屋子。
+
+# ---- 常见问法集中维护在 tests.yaml（type: common-question），作为问法召回与黄金集来源 ----
+
+# ---- 预设澄清：裁决兜底文案，避免模型临场组织 ----
+clarifications:
+  compound: 包含两个待问点时，引导拆成「钟的状态」与「谁动过钟」分别问。
+  insufficient: 题库没有对应信息时回答「无法确定」，不凭常识补全。
+  falsePremise: 只指出不成立的前提部分，不展开来人身份或进入方式。
+
+# ---- 里程碑 M1-M3：所需 factId／边必须已配置；两套文案都不直接说出反转结论 ----
+milestones:
+  - milestoneId: slow-clock.m1
+    level: 方向                    # 方向 / 关联 / 关键
+    order: 1
+    requiredFactIds: [slow-clock.f02, slow-clock.f06]
+    requiredEdges: []
+    strictCopy: 可以先留意挂钟前后状态有没有变化。
+    guideCopy: 先问问挂钟平时和当天走得是否一样。
+  - milestoneId: slow-clock.m2
+    level: 关联
+    order: 2
+    requiredFactIds: [slow-clock.f03, slow-clock.f04, slow-clock.f05]
+    requiredEdges: [slow-clock.e04]
+    strictCopy: 把「谁能动钟」和「钟怎么被校时」放在一起看。
+    guideCopy: 确认谁有可能接触挂钟，再想想校时需要什么操作。
+  - milestoneId: slow-clock.m3
+    level: 关键
+    order: 3
+    requiredFactIds: [slow-clock.f08]
+    requiredEdges: [slow-clock.e02, slow-clock.e03, slow-clock.e06]
+    strictCopy: 留意打开后盖这个动作。
+    guideCopy: 回到校时的操作方式，确认来人做了什么。
+
+# ---- 提交 rubric：事件经过 / 人物关系 / 核心动机 / 关键反转；不适用维度标 applicable: false ----
+rubric:
+  - dimension: 事件经过
+    requiredFactIds: [slow-clock.f02, slow-clock.f06, slow-clock.f07, slow-clock.f08]
+    tolerance: 不要求逐字一致，因果顺序正确即可
+  - dimension: 人物关系
+    requiredFactIds: [slow-clock.f01, slow-clock.f05, slow-clock.f09]
+    tolerance: 承认闯入者身份未知，不强行指认
+  - dimension: 核心动机
+    applicable: false
+    requiredFactIds: []
+    note: 本题未设定来人动机，提交时不以此维度扣分
+  - dimension: 关键反转
+    requiredFactIds: [slow-clock.f08]
+    requiredEdges: [slow-clock.e01, slow-clock.e03, slow-clock.e06]
+    tolerance: 能说清「慢钟变准」与「后盖校时」的关联
+
+# ---- 来源：原创只留作者/日期/内部使用确认；第三方才补许可范围与证据引用 ----
+ownership:
+  sourceClass: original           # original / authorized / open-license / inspired-rewrite / ugc-future
+  author: "TODO 占位符：作者或贡献者"
+  createdAt: "YYYY-MM-DD"         # 原创创作日期
+  internalUseConfirmed: false      # 作者确认允许本项目内部改编与展示后才可发布
+  rights:                          # 仅第三方材料需要逐项核对；原创不填授权合同
+    adaptation: null               # 第三方：改编范围
+    onlineDistribution: null        # 第三方：实际展示／传播范围
+    commercial: null                # 仅实际涉及商用时核对；内部试用不默认要求商用授权
+  attribution:
+    copy: null                     # 第三方要求署名时填写
+    placement: null
+  license:
+    name: null                     # 第三方开放许可填具体名称与版本，如 CC BY 4.0；原创留 null
+    version: null
+  evidence:                        # 原创可为 null；第三方敏感原件只存受控位置，此处留引用与哈希
+    ref: null
+    snapshotHash: null
+    obtainedAt: null
+  note: 本示例不虚构真实作者确认或第三方授权；来源要求未满足前不得进入 published。
+
+# ---- 质量门槛：硬门槛任一不通过即不可发布；首版不设评分分数与发布线 ----
+quality:
+  hardGate:
+    logicConsistent: pending       # 逻辑自洽
+    reachable: pending             # 线索可达
+    fair: pending                  # 公平
+    foreshadowed: pending          # 反转有伏笔
+    discussionSpace: pending       # 声明人数档内可多人推进
+    compliant: pending             # 合规与权属
+  reviewNotes: []
+
+# ---- 试玩记录：少量同事试玩，只记问题与结论，不回收分层指标，不设样本门槛 ----
+playtest:
+  status: not-started               # not-started / in-progress / done
+  date: null                        # 试玩日期
+  issues: []                        # 发现的问题，回指 factId 或因果边
+  conclusion: null                  # 可发布 / 退回草稿修订 / 暂停待核实
