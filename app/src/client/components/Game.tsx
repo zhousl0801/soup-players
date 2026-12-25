@@ -1,17 +1,29 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
+  HINT_FOCUS_OPTIONS,
+  HINT_LEVEL_META,
+  HINT_PRECISION_PENALTY,
   type AnswerEvent,
   type ClueCategory,
   type FinalDraft,
+  type HintEvent,
+  type HintFocus,
   type RoomSnapshot,
+  type TimelineEvent,
 } from '../../shared/contracts';
 import { commandId } from '../api';
 import { useCommands } from '../command-context';
-import { useFocusTrap } from '../use-focus-trap';
 import { ClaudeMark, MemberAvatar } from './Claude';
 
 const categories: ClueCategory[] = ['人物', '时间', '地点', '动机', '手法', '其他'];
+const BOTTOM_THRESHOLD = 48;
 type FilterTab = 'all' | 'question' | 'discussion';
+
+function matchesFilterTab(event: TimelineEvent, tab: FilterTab): boolean {
+  if (tab === 'all') return true;
+  if (tab === 'question') return ['question', 'answer', 'challenge', 'correction', 'hint'].includes(event.type);
+  return event.type === 'discussion';
+}
 
 function combineDraft(draft?: FinalDraft): string {
   if (!draft) return '';
@@ -107,6 +119,15 @@ function ArrowUpIcon() {
   );
 }
 
+function ArrowDownIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <polyline points="19 12 12 19 5 12" />
+    </svg>
+  );
+}
+
 function CloseIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
@@ -129,10 +150,12 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   const [mode, setMode] = useState<'question' | 'discussion'>('question');
   const [text, setText] = useState('');
   const [storyOpen, setStoryOpen] = useState(true);
-  const [drawer, setDrawer] = useState(false);
+  const [activeTray, setActiveTray] = useState<'clue' | 'submission' | null>(null);
+  const [trayHeight, setTrayHeight] = useState<number | null>(null);
+  const clueOpen = activeTray === 'clue';
+  const drawer = activeTray === 'submission';
   const roundKey = `${snapshot.code}:${snapshot.roundId ?? snapshot.lockedStory?.storyId ?? ''}`;
   const draftStorageKey = `soup:draft:${roundKey}`;
-  const [clueOpen, setClueOpen] = useState(false);
   const [seenClueIds, setSeenClueIds] = useState<Set<string>>(() => new Set(snapshot.clues.map((clue) => clue.id)));
   const [dismissedSubmitKey, setDismissedSubmitKey] = useState('');
   const [answerText, setAnswerText] = useState(() => readLocalDraft(draftStorageKey) ?? combineDraft(snapshot.mySubmission.draft));
@@ -140,25 +163,162 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   const [revealing, setRevealing] = useState(false);
   const [hypothesis, setHypothesis] = useState('');
   const [category, setCategory] = useState<ClueCategory>('其他');
-  const drawerRef = useRef<HTMLElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const clueDrawerRef = useRef<HTMLElement>(null);
-  const clueCloseRef = useRef<HTMLButtonElement>(null);
-  const streamEndRef = useRef<HTMLDivElement>(null);
-  const prevRoundKeyRef = useRef(roundKey);
+  const [hintPanelOpen, setHintPanelOpen] = useState(false);
+  const [hintFocus, setHintFocus] = useState<HintFocus>('auto');
+  const hintPopoverRef = useRef<HTMLDivElement>(null);
+  const hintTriggerRef = useRef<HTMLButtonElement>(null);
+  const trayRef = useRef<HTMLElement>(null);
+  const trayCloseRef = useRef<HTMLButtonElement>(null);
+  const trayReturnFocusRef = useRef<HTMLElement | null>(null);
+  const trayDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const programmaticTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const tabRef = useRef<FilterTab>(tab);
+  tabRef.current = tab;
+  const prevRoundKeyRef = useRef<string | null>(null);
   const prevTimelineLenRef = useRef(snapshot.timeline.length);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [unreadCount, setUnreadCount] = useState(0);
   const answerDirtyRef = useRef(Boolean(readLocalDraft(draftStorageKey)));
   const answerVersionRef = useRef(0);
   const pendingSubmitRef = useRef<{ text: string; commandId: string } | null>(null);
   const ownDraftKey = JSON.stringify(snapshot.mySubmission.draft);
+
+  const checkNearBottom = useCallback(
+    (el: HTMLElement): boolean => el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD,
+    [],
+  );
+
+  const clearProgrammaticScroll = useCallback(() => {
+    programmaticScrollRef.current = false;
+    if (programmaticTimerRef.current !== null) {
+      window.clearTimeout(programmaticTimerRef.current);
+      programmaticTimerRef.current = null;
+    }
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: 'auto' | 'smooth') => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const resolvedBehavior = prefersReduced ? 'auto' : behavior;
+    clearProgrammaticScroll();
+    isAtBottomRef.current = true;
+    setIsAtBottom(true);
+    setUnreadCount(0);
+    if (resolvedBehavior === 'auto') {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      return;
+    }
+    programmaticScrollRef.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    programmaticTimerRef.current = window.setTimeout(() => {
+      programmaticScrollRef.current = false;
+      programmaticTimerRef.current = null;
+      const current = chatScrollRef.current;
+      if (!current) return;
+      const near = checkNearBottom(current);
+      isAtBottomRef.current = near;
+      setIsAtBottom(near);
+      if (near) setUnreadCount(0);
+    }, 650);
+  }, [checkNearBottom, clearProgrammaticScroll]);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+
+    const near = checkNearBottom(el);
+    if (near) {
+      clearProgrammaticScroll();
+      if (!isAtBottomRef.current) {
+        isAtBottomRef.current = true;
+        setIsAtBottom(true);
+      }
+      setUnreadCount((count) => (count === 0 ? 0 : 0));
+      return;
+    }
+
+    if (programmaticScrollRef.current && currentTop >= prevTop - 2) {
+      return;
+    }
+
+    clearProgrammaticScroll();
+    if (isAtBottomRef.current) {
+      isAtBottomRef.current = false;
+      setIsAtBottom(false);
+    }
+  }, [checkNearBottom, clearProgrammaticScroll]);
+
+  useEffect(() => () => clearProgrammaticScroll(), [clearProgrammaticScroll]);
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const current = chatScrollRef.current;
+      if (!current) return;
+      if (isAtBottomRef.current) {
+        current.scrollTop = current.scrollHeight;
+        lastScrollTopRef.current = current.scrollTop;
+        return;
+      }
+      if (checkNearBottom(current)) {
+        clearProgrammaticScroll();
+        isAtBottomRef.current = true;
+        setIsAtBottom(true);
+        setUnreadCount(0);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [checkNearBottom, clearProgrammaticScroll]);
 
   useEffect(() => {
     const saved = readLocalDraft(draftStorageKey);
     answerDirtyRef.current = Boolean(saved);
     pendingSubmitRef.current = null;
     setConfirmSubmit(false);
+    setHintPanelOpen(false);
+    setHintFocus('auto');
     setAnswerText(saved ?? combineDraft(snapshot.mySubmission.draft));
   }, [roundKey, draftStorageKey]);
+
+  useEffect(() => {
+    if (snapshot.hintRequest) {
+      setHintPanelOpen(false);
+    }
+  }, [snapshot.hintRequest]);
+
+  useEffect(() => {
+    if (!hintPanelOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHintPanelOpen(false);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (
+        hintPopoverRef.current?.contains(target)
+        || hintTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setHintPanelOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [hintPanelOpen]);
 
   useEffect(() => {
     if (!answerDirtyRef.current && snapshot.mySubmission.draft) {
@@ -174,6 +334,7 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     if (prevRoundKeyRef.current !== roundKey) {
       prevRoundKeyRef.current = roundKey;
       prevTimelineLenRef.current = snapshot.timeline.length;
+      scrollToBottom('auto');
       return;
     }
     const prevLen = prevTimelineLenRef.current;
@@ -184,11 +345,36 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     const hasOwnMessage = addedEvents.some(
       (event) => (event.type === 'question' || event.type === 'discussion') && event.actorId === snapshot.meId,
     );
-    if (!hasOwnMessage) return;
+    const visibleAddedCount = addedEvents.filter((event) => matchesFilterTab(event, tabRef.current)).length;
 
-    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    streamEndRef.current?.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', block: 'end' });
-  }, [roundKey, snapshot.meId, snapshot.timeline]);
+    if (hasOwnMessage) {
+      scrollToBottom('smooth');
+      return;
+    }
+
+    if (visibleAddedCount === 0) return;
+
+    if (isAtBottomRef.current) {
+      scrollToBottom('smooth');
+      return;
+    }
+
+    setUnreadCount((count) => count + visibleAddedCount);
+    setIsAtBottom(false);
+  }, [roundKey, scrollToBottom, snapshot.meId, snapshot.timeline]);
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    if (isAtBottomRef.current) {
+      scrollToBottom('auto');
+      return;
+    }
+    const near = checkNearBottom(el);
+    isAtBottomRef.current = near;
+    setIsAtBottom(near);
+    if (near) setUnreadCount(0);
+  }, [checkNearBottom, scrollToBottom, tab]);
 
   const factClues = snapshot.clues.filter((clue) => clue.kind === 'fact');
   const hypothesisClues = snapshot.clues.filter((clue) => clue.kind === 'hypothesis');
@@ -219,9 +405,8 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     (player) => player.id !== snapshot.meId && snapshot.submissions[player.id]?.status === 'locked',
   ).length;
   const cluesOrganized = factClues.length >= 1 && snapshot.clues.length >= 2;
-  const autoHintCount = snapshot.timeline.filter((event) => event.type === 'hint' && event.trigger === 'auto').length;
-  const submitSignalKey = (cluesOrganized || autoHintCount > 0 || otherLockedCount > 0)
-    ? `org:${cluesOrganized ? 1 : 0}|hint:${autoHintCount}|locked:${otherLockedCount}`
+  const submitSignalKey = (cluesOrganized || otherLockedCount > 0)
+    ? `org:${cluesOrganized ? 1 : 0}|locked:${otherLockedCount}`
     : '';
 
   useEffect(() => {
@@ -244,22 +429,90 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     }
   }, [drawer, submitSignalKey, dismissedSubmitKey]);
 
-  useFocusTrap(clueOpen && !drawer, clueDrawerRef, clueCloseRef, () => setClueOpen(false));
-  useFocusTrap(drawer, drawerRef, closeRef, () => setDrawer(false));
+  const closeTray = useCallback((restoreFocus = false) => {
+    setActiveTray(null);
+    if (restoreFocus) {
+      const target = trayReturnFocusRef.current;
+      trayReturnFocusRef.current = null;
+      if (target?.isConnected) {
+        window.requestAnimationFrame(() => target.focus());
+      }
+    }
+  }, []);
 
-  const timeline = useMemo(() => snapshot.timeline.filter((event) => {
-    if (tab === 'all') return true;
-    if (tab === 'question') return ['question', 'answer', 'challenge', 'correction', 'hint'].includes(event.type);
-    return event.type === 'discussion';
-  }), [snapshot.timeline, tab]);
+  const toggleTray = useCallback((next: 'clue' | 'submission') => {
+    setActiveTray((current) => {
+      if (current === next) return null;
+      if (current === null) {
+        trayReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!activeTray) return;
+    trayCloseRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || hintPanelOpen) return;
+      event.preventDefault();
+      closeTray(true);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [activeTray, closeTray, hintPanelOpen]);
+
+  function startTrayResize(event: ReactPointerEvent<HTMLDivElement>): void {
+    const trayEl = trayRef.current;
+    if (!trayEl) return;
+    event.preventDefault();
+    const startHeight = trayEl.getBoundingClientRect().height;
+    trayDragRef.current = { startY: event.clientY, startHeight };
+    const onMove = (moveEvent: PointerEvent) => {
+      const drag = trayDragRef.current;
+      if (!drag) return;
+      const minH = 200;
+      const maxH = Math.max(260, Math.round(window.innerHeight * 0.68));
+      const next = Math.min(maxH, Math.max(minH, Math.round(drag.startHeight + (drag.startY - moveEvent.clientY))));
+      setTrayHeight(next);
+    };
+    const onUp = () => {
+      trayDragRef.current = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  const timeline = useMemo(
+    () => snapshot.timeline.filter((event) => matchesFilterTab(event, tab)),
+    [snapshot.timeline, tab],
+  );
 
   if (!me || !snapshot.lockedStory) return null;
   const online = snapshot.players.filter((player) => player.online);
+  const onlineIds = new Set(online.map((player) => player.id));
   const hostOnline = snapshot.players.some((player) => player.isHost && player.online);
   const canTriggerReveal = me.isHost || !hostOnline;
   const canReveal = online.every((player) => ['locked', 'skip'].includes(snapshot.submissions[player.id]?.status ?? 'draft'));
-  const usedHints = snapshot.timeline.filter((event) => event.type === 'hint' && event.trigger === 'manual').length;
+  const hintEvents = snapshot.timeline.filter((event): event is HintEvent => event.type === 'hint');
+  const usedHints = hintEvents.length;
+  const nextHintLevel = Math.min(3, usedHints + 1) as 1 | 2 | 3;
   const hintRequester = snapshot.hintRequest ? snapshot.players.find((player) => player.id === snapshot.hintRequest?.requesterId) : null;
+  const hintRequestConfirmed = snapshot.hintRequest
+    ? Array.from(new Set([snapshot.hintRequest.requesterId, ...snapshot.hintRequest.confirmedIds]))
+    : [];
+  const hintRequestRejected = snapshot.hintRequest?.rejectedIds ?? [];
+  const hintOnlineConfirmed = hintRequestConfirmed.filter((id) => onlineIds.has(id)).length;
+  const hintOnlineRejected = hintRequestRejected.filter((id) => onlineIds.has(id)).length;
+  const hintRequiredVotes = snapshot.hintRequest?.requiredVotes
+    ?? (online.length <= 1 ? 1 : online.length <= 3 ? 2 : Math.ceil(online.length / 2));
+  const hintReqFocusLabel = snapshot.hintRequest?.focus && snapshot.hintRequest.focus !== 'auto'
+    ? HINT_FOCUS_OPTIONS.find((item) => item.id === snapshot.hintRequest?.focus)?.label
+    : undefined;
   const hasUnreadClues = !clueOpen && snapshot.clues.some((clue) => clue.creatorId !== snapshot.meId && !seenClueIds.has(clue.id));
   const showSubmitNotify = !drawer
     && snapshot.mySubmission.status === 'draft'
@@ -286,6 +539,7 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   }
 
   function scrollToQuestion(questionId: string): void {
+    clearProgrammaticScroll();
     const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const el = document.getElementById(`question-${questionId}`);
     el?.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', block: 'center' });
@@ -293,14 +547,6 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
 
   function jumpToQuestionFromClue(questionId: string): void {
     if (tab === 'discussion') setTab('all');
-    const isNarrow = window.matchMedia('(max-width: 959px)').matches;
-    if (isNarrow) {
-      setClueOpen(false);
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => scrollToQuestion(questionId));
-      });
-      return;
-    }
     window.requestAnimationFrame(() => scrollToQuestion(questionId));
   }
 
@@ -334,10 +580,11 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
         <div className="game-topbar-actions">
           <button
             type="button"
-            className="btn btn-sm ghost notify-anchor"
+            className={`btn btn-sm notify-anchor ${clueOpen ? 'selected-soft' : 'ghost'}`}
+            aria-expanded={clueOpen}
             onClick={() => {
               setSeenClueIds(new Set(snapshot.clues.map((clue) => clue.id)));
-              setClueOpen(true);
+              toggleTray('clue');
             }}
           >
             <span>线索{snapshot.clues.length > 0 ? ` ${snapshot.clues.length}` : ''}</span>
@@ -347,11 +594,12 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
           </button>
           <button
             type="button"
-            className={`btn btn-sm notify-anchor ${snapshot.mySubmission.status === 'draft' ? 'primary' : ''}`}
+            className={`btn btn-sm notify-anchor ${drawer ? 'selected-soft' : snapshot.mySubmission.status === 'draft' ? 'primary' : ''}`}
+            aria-expanded={drawer}
             title={showSubmitNotify ? '线索已整理，可准备提交答案' : undefined}
             onClick={() => {
               if (submitSignalKey) setDismissedSubmitKey(submitSignalKey);
-              setDrawer(true);
+              toggleTray('submission');
             }}
           >
             <span>{submitLabel}</span>
@@ -387,8 +635,19 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
         </section>
       )}
 
-      <div className="chat-scroll">
-        <div className="chat-stream">
+      <div className="chat-stage">
+        <div
+          className="chat-scroll"
+          ref={chatScrollRef}
+          onScroll={handleChatScroll}
+          onWheel={(event) => {
+            if (event.deltaY < 0) clearProgrammaticScroll();
+          }}
+          onTouchStart={() => {
+            if (programmaticScrollRef.current) clearProgrammaticScroll();
+          }}
+        >
+          <div className="chat-stream">
           <div className="stream-filters" role="tablist" aria-label="消息筛选">
             {([['all', '全部'], ['question', '提问'], ['discussion', '讨论']] as [FilterTab, string][]).map(([value, label]) => (
               <button
@@ -520,11 +779,24 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
             }
 
             if (event.type === 'hint') {
+              const levelMeta = HINT_LEVEL_META[event.level];
               return (
                 <article className="msg-hint-card" key={event.id}>
                   <ClaudeMark size={18} color="#1F1E1D" label="主理人" />
                   <div className="msg-hint-body">
-                    <span className="msg-hint-label">L{event.level} 提示</span>
+                    <div className="msg-hint-head">
+                      <span className="msg-hint-label">L{event.level} · {levelMeta.name}</span>
+                      {event.focusLabel && <span className="msg-hint-tag">{event.focusLabel}</span>}
+                      {event.refQuestionId && typeof event.refQuestionNumber === 'number' && (
+                        <button
+                          type="button"
+                          className="msg-ref-tag"
+                          onClick={() => scrollToQuestion(event.refQuestionId!)}
+                        >
+                          关联 #Q{event.refQuestionNumber}
+                        </button>
+                      )}
+                    </div>
                     <p>{event.text}</p>
                   </div>
                 </article>
@@ -564,25 +836,144 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
               <div className="msg-system" key={event.id}>{event.text}</div>
             );
           })}
-          <div ref={streamEndRef} />
+          </div>
         </div>
+
+        {!isAtBottom && (
+          <div className="jump-latest-wrap">
+            <button
+              type="button"
+              className={`jump-latest-btn ${unreadCount > 0 ? 'has-unread' : ''}`}
+              onClick={() => scrollToBottom('smooth')}
+            >
+              <ArrowDownIcon />
+              <span>检查最新消息</span>
+              {unreadCount > 0 && (
+                <span className="jump-latest-badge" aria-label={`${unreadCount} 条新消息`}>
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="composer-region">
+      <div className={`composer-region ${activeTray ? 'has-tray' : ''}`}>
         {snapshot.hintRequest && (
           <section className="hint-banner" aria-live="polite">
-            <span>{hintRequester?.nickname ?? '成员'} 请求 L{snapshot.hintRequest.level} 提示，需另一位成员确认</span>
-            <div className="hint-banner-actions">
-              {snapshot.hintRequest.requesterId === me.id ? (
-                <button type="button" className="btn btn-sm ghost" disabled={busy} onClick={() => void run('hint:cancel')}>取消</button>
-              ) : (
-                <button type="button" className="btn btn-sm primary" disabled={busy || !me.online} onClick={() => void run('hint:confirm')}>确认提示</button>
-              )}
-            </div>
+            {snapshot.hintRequest.status === 'generating' ? (
+              <div className="hint-banner-copy">
+                <span className="hint-banner-title">
+                  <span className="hint-generating-dot" aria-hidden="true" />
+                  主理人正在结合已公开问答整理 L{snapshot.hintRequest.level} · {HINT_LEVEL_META[snapshot.hintRequest.level].name} 提示…
+                </span>
+              </div>
+            ) : (
+              <>
+                <div className="hint-banner-copy">
+                  <span className="hint-banner-title">
+                    {hintRequester?.nickname ?? '成员'} 请求 L{snapshot.hintRequest.level} · {HINT_LEVEL_META[snapshot.hintRequest.level].name}
+                    {hintReqFocusLabel ? `（${hintReqFocusLabel}）` : ''}
+                    {' · '}
+                    {hintOnlineConfirmed}/{hintRequiredVotes} 人同意
+                    {hintOnlineRejected > 0 ? ` · ${hintOnlineRejected} 人反对` : ''}
+                  </span>
+                  <small className="hint-banner-meta">
+                    过半同意后由主理人结合已公开问答点拨 · 全员精准分 -{HINT_PRECISION_PENALTY}
+                  </small>
+                </div>
+                <div className="hint-banner-actions">
+                  {snapshot.hintRequest.requesterId !== me.id && (
+                    <>
+                      {hintRequestConfirmed.includes(me.id) ? (
+                        <span className="hint-vote-pill">已同意</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm primary"
+                          disabled={busy || !me.online}
+                          onClick={() => void run('hint:confirm')}
+                        >
+                          确认提示
+                        </button>
+                      )}
+                      {hintRequestRejected.includes(me.id) ? (
+                        <span className="hint-vote-pill muted">已反对</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm ghost"
+                          disabled={busy || !me.online}
+                          onClick={() => void run('hint:reject')}
+                        >
+                          反对
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {(snapshot.hintRequest.requesterId === me.id || me.isHost) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm ghost"
+                      disabled={busy}
+                      onClick={() => void run('hint:cancel')}
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </section>
         )}
 
         <div className="claude-composer">
+          {hintPanelOpen && usedHints < 3 && !snapshot.hintRequest && (
+            <div ref={hintPopoverRef} className="hint-popover" role="dialog" aria-label="发起提示">
+              <div className="hint-popover-head">
+                <strong>L{nextHintLevel} · {HINT_LEVEL_META[nextHintLevel].name}</strong>
+                <span className="hint-cost-tag">精准分 -{HINT_PRECISION_PENALTY}</span>
+              </div>
+              <p className="hint-popover-desc">{HINT_LEVEL_META[nextHintLevel].desc}</p>
+              <div className="hint-focus-group" role="group" aria-label="提示焦点">
+                {HINT_FOCUS_OPTIONS.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    className={`hint-focus-pill ${hintFocus === option.id ? 'active' : ''}`}
+                    aria-pressed={hintFocus === option.id}
+                    onClick={() => setHintFocus(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <div className="hint-popover-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm ghost"
+                  onClick={() => setHintPanelOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm primary"
+                  disabled={busy || !me.online}
+                  onClick={() => {
+                    void run('hint:request', { focus: hintFocus }).then((ok) => {
+                      if (ok) {
+                        setHintPanelOpen(false);
+                        setHintFocus('auto');
+                      }
+                    });
+                  }}
+                >
+                  {online.length <= 1 ? '获取提示' : '发起提示'}
+                </button>
+              </div>
+            </div>
+          )}
           <textarea
             aria-label="输入消息"
             rows={2}
@@ -619,11 +1010,13 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                 </button>
               </div>
               <button
+                ref={hintTriggerRef}
                 type="button"
-                className="hint-chip-btn"
+                className={`hint-chip-btn ${hintPanelOpen ? 'active' : ''}`}
+                aria-expanded={hintPanelOpen}
                 disabled={busy || usedHints >= 3 || Boolean(snapshot.hintRequest)}
-                onClick={() => void run('hint:request')}
-                title={usedHints >= 3 ? '提示已用完' : '发起提示请求'}
+                onClick={() => setHintPanelOpen((open) => !open)}
+                title={usedHints >= 3 ? '提示已用完' : '选择提示焦点并发起提示'}
               >
                 {usedHints >= 3 ? '提示已用完' : `提示 ${usedHints}/3`}
               </button>
@@ -642,16 +1035,79 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
       </div>
 
       {clueOpen && (
-        <div className="drawer-mask" onClick={() => setClueOpen(false)}>
-          <aside ref={clueDrawerRef} className="side-drawer clue-drawer" role="dialog" aria-modal="true" aria-labelledby="clue-drawer-title" onClick={(event) => event.stopPropagation()}>
-            <div className="drawer-header">
-              <h2 id="clue-drawer-title">线索</h2>
-              <button ref={clueCloseRef} type="button" className="icon-btn" onClick={() => setClueOpen(false)} aria-label="关闭线索">
-                <CloseIcon />
-              </button>
+        <aside
+          ref={trayRef}
+          className="bottom-tray clue-drawer"
+          style={trayHeight ? { height: `${trayHeight}px` } : undefined}
+          role="region"
+          aria-labelledby="clue-drawer-title"
+        >
+          <div
+            className="bottom-tray-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="拖动调整面板高度"
+            title="拖动调整高度，双击恢复默认"
+            onPointerDown={startTrayResize}
+            onDoubleClick={() => setTrayHeight(null)}
+          >
+            <span className="bottom-tray-grip" />
+          </div>
+          <div className="bottom-tray-inner">
+            <div className="bottom-tray-header">
+              <div className="bottom-tray-title-group">
+                <h2 id="clue-drawer-title">线索</h2>
+                <span className="bottom-tray-meta">可边翻上方聊天记录边整理</span>
+              </div>
+              <div className="bottom-tray-header-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm ghost"
+                  onClick={() => {
+                    if (submitSignalKey) setDismissedSubmitKey(submitSignalKey);
+                    setActiveTray('submission');
+                  }}
+                >
+                  切到提交答案
+                </button>
+                <button ref={trayCloseRef} type="button" className="icon-btn" onClick={() => closeTray(true)} aria-label="关闭线索">
+                  <CloseIcon />
+                </button>
+              </div>
             </div>
 
             <div className="clue-drawer-body">
+              {hintEvents.length > 0 && (
+                <div className="clue-section">
+                  <h3>主理人提示 ({hintEvents.length})</h3>
+                  <div className="clue-list">
+                    {hintEvents.map((hint) => (
+                      <article className="clue-hint-card" key={hint.id}>
+                        <div className="clue-item-head">
+                          <span className="clue-kind hint">L{hint.level} · {HINT_LEVEL_META[hint.level].name}</span>
+                          {hint.refQuestionId && typeof hint.refQuestionNumber === 'number' ? (
+                            <small className="clue-source-meta">
+                              {hint.focusLabel ? <span>{hint.focusLabel} · </span> : null}
+                              <button
+                                type="button"
+                                className="clue-source-btn"
+                                onClick={() => jumpToQuestionFromClue(hint.refQuestionId!)}
+                                aria-label={`跳转到 #Q${hint.refQuestionNumber}`}
+                              >
+                                #Q{hint.refQuestionNumber}
+                              </button>
+                            </small>
+                          ) : hint.focusLabel ? (
+                            <small>{hint.focusLabel}</small>
+                          ) : null}
+                        </div>
+                        <strong>{hint.text}</strong>
+                      </article>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="clue-section">
                 <h3>已确认线索 ({factClues.length})</h3>
                 {factClues.length === 0 ? (
@@ -765,149 +1221,177 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                 <button type="submit" className="btn btn-sm primary" disabled={busy || !hypothesis.trim()}>添加</button>
               </div>
             </form>
-          </aside>
-        </div>
+          </div>
+        </aside>
       )}
 
       {drawer && (
-        <div className="drawer-mask" onClick={() => setDrawer(false)}>
-          <aside
-            ref={drawerRef}
-            className="side-drawer submission-drawer"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="submission-title"
-            onClick={(event) => event.stopPropagation()}
+        <aside
+          ref={trayRef}
+          className="bottom-tray submission-drawer"
+          style={trayHeight ? { height: `${trayHeight}px` } : undefined}
+          role="region"
+          aria-labelledby="submission-title"
+        >
+          <div
+            className="bottom-tray-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="拖动调整面板高度"
+            title="拖动调整高度，双击恢复默认"
+            onPointerDown={startTrayResize}
+            onDoubleClick={() => setTrayHeight(null)}
           >
-            <div className="drawer-header">
-              <div>
+            <span className="bottom-tray-grip" />
+          </div>
+          <div className="bottom-tray-inner">
+            <div className="bottom-tray-header">
+              <div className="bottom-tray-title-group">
                 <h2 id="submission-title">提交答案</h2>
-                <p className="drawer-subtitle">提交前仅自己可见 · 提交次数越少，精准分越高</p>
+                <span className="bottom-tray-meta">提交前仅自己可见 · 提交次数越少，精准分越高</span>
               </div>
-              <button ref={closeRef} type="button" className="icon-btn" onClick={() => setDrawer(false)} aria-label="关闭提交答案">
-                <CloseIcon />
-              </button>
-            </div>
-
-            <label className="draft-field answer-field">
-              <textarea
-                aria-label="你的推理答案"
-                value={answerText}
-                maxLength={4000}
-                placeholder="完整写出你的推理：发生了什么、关键人物与关系、核心动机与反转…"
-                onChange={(event) => {
-                  const nextValue = event.target.value;
-                  answerDirtyRef.current = true;
-                  answerVersionRef.current += 1;
-                  pendingSubmitRef.current = null;
-                  writeLocalDraft(draftStorageKey, nextValue);
-                  setAnswerText(nextValue);
-                }}
-              />
-            </label>
-
-            {confirmSubmit ? (
-              <section className="submit-confirm" role="alert">
-                <p>确定提交当前答案？（第 {nextAttempt} 次提交，提交次数越少，精准分越高）</p>
-                <div className="submit-confirm-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm ghost"
-                    disabled={busy}
-                    onClick={() => setConfirmSubmit(false)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm primary"
-                    disabled={busy || !answerText.trim()}
-                    onClick={() => {
-                      const textAtSubmit = answerText;
-                      const versionAtSubmit = answerVersionRef.current;
-                      const storageKeyAtSubmit = draftStorageKey;
-                      const cmdId = pendingSubmitRef.current?.text === textAtSubmit
-                        ? pendingSubmitRef.current.commandId
-                        : commandId();
-                      pendingSubmitRef.current = { text: textAtSubmit, commandId: cmdId };
-                      void run('submission:lock', {
-                        commandId: cmdId,
-                        draft: { event: textAtSubmit, people: '', motive: '', twist: '' },
-                      }).then((ok) => {
-                        if (!ok) return;
-                        if (pendingSubmitRef.current?.commandId === cmdId) {
-                          pendingSubmitRef.current = null;
-                        }
-                        if (answerVersionRef.current === versionAtSubmit) {
-                          answerDirtyRef.current = false;
-                          removeLocalDraft(storageKeyAtSubmit);
-                        }
-                        setConfirmSubmit(false);
-                      });
-                    }}
-                  >
-                    确认提交
-                  </button>
-                </div>
-              </section>
-            ) : (
-              <div className="drawer-actions">
+              <div className="bottom-tray-header-actions">
                 <button
                   type="button"
-                  className="btn primary"
-                  disabled={busy || !answerText.trim()}
-                  onClick={() => setConfirmSubmit(true)}
+                  className="btn btn-sm ghost"
+                  onClick={() => {
+                    setSeenClueIds(new Set(snapshot.clues.map((clue) => clue.id)));
+                    setActiveTray('clue');
+                  }}
                 >
-                  {isSubmitted ? '重新提交' : '提交答案'}
+                  看线索{snapshot.clues.length > 0 ? ` ${snapshot.clues.length}` : ''}
+                </button>
+                <button ref={trayCloseRef} type="button" className="icon-btn" onClick={() => closeTray(true)} aria-label="关闭提交答案">
+                  <CloseIcon />
                 </button>
               </div>
-            )}
-
-            <div className="submission-progress">
-              <h3>提交进度</h3>
-              {snapshot.players.map((player) => {
-                const sub = snapshot.submissions[player.id];
-                const status = sub?.status ?? 'draft';
-                const attempts = Math.max(1, sub?.submitCount ?? 1);
-                const statusText = status === 'locked'
-                  ? `已提交 · ${attempts} 次`
-                  : status === 'skip'
-                    ? '已跳过'
-                    : status === 'missing'
-                      ? '缺交'
-                      : '未提交';
-                return (
-                  <div className="standing-row" key={player.id}>
-                    <span className="standing-player">
-                      <MemberAvatar name={player.nickname} color={player.color} online={player.online} size="sm" />
-                      <span>{player.nickname}</span>
-                    </span>
-                    <span className={`sub-status sub-${status}`}>{statusText}</span>
-                  </div>
-                );
-              })}
-              {canTriggerReveal && (
-                <>
-                  {!me.isHost && !hostOnline && (
-                    <p className="drawer-subtitle reveal-hint">房主当前离线，在线成员可代为揭晓真相</p>
-                  )}
-                  <button
-                    type="button"
-                    className="btn primary full"
-                    disabled={busy || revealing || !canReveal}
-                    title={canReveal ? '' : '等待所有在线成员完成提交'}
-                    onClick={() => {
-                      setRevealing(true);
-                      void run('result:reveal').finally(() => setRevealing(false));
-                    }}
-                  >
-                    {revealing ? '正在评分并揭晓…' : '揭晓真相'}
-                  </button>
-                </>
-              )}
             </div>
-          </aside>
-        </div>
+
+            <div className="submission-tray-body">
+              <div className="submission-editor-col">
+                <label className="draft-field answer-field">
+                  <textarea
+                    aria-label="你的推理答案"
+                    value={answerText}
+                    maxLength={4000}
+                    placeholder="完整写出你的推理：发生了什么、关键人物与关系、核心动机与反转…"
+                    onChange={(event) => {
+                      const nextValue = event.target.value;
+                      answerDirtyRef.current = true;
+                      answerVersionRef.current += 1;
+                      pendingSubmitRef.current = null;
+                      writeLocalDraft(draftStorageKey, nextValue);
+                      setAnswerText(nextValue);
+                    }}
+                  />
+                </label>
+
+                {confirmSubmit ? (
+                  <section className="submit-confirm" role="alert">
+                    <p>确定提交当前答案？（第 {nextAttempt} 次提交，提交次数越少，精准分越高）</p>
+                    <div className="submit-confirm-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm ghost"
+                        disabled={busy}
+                        onClick={() => setConfirmSubmit(false)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm primary"
+                        disabled={busy || !answerText.trim()}
+                        onClick={() => {
+                          const textAtSubmit = answerText;
+                          const versionAtSubmit = answerVersionRef.current;
+                          const storageKeyAtSubmit = draftStorageKey;
+                          const cmdId = pendingSubmitRef.current?.text === textAtSubmit
+                            ? pendingSubmitRef.current.commandId
+                            : commandId();
+                          pendingSubmitRef.current = { text: textAtSubmit, commandId: cmdId };
+                          void run('submission:lock', {
+                            commandId: cmdId,
+                            draft: { event: textAtSubmit, people: '', motive: '', twist: '' },
+                          }).then((ok) => {
+                            if (!ok) return;
+                            if (pendingSubmitRef.current?.commandId === cmdId) {
+                              pendingSubmitRef.current = null;
+                            }
+                            if (answerVersionRef.current === versionAtSubmit) {
+                              answerDirtyRef.current = false;
+                              removeLocalDraft(storageKeyAtSubmit);
+                            }
+                            setConfirmSubmit(false);
+                          });
+                        }}
+                      >
+                        确认提交
+                      </button>
+                    </div>
+                  </section>
+                ) : (
+                  <div className="drawer-actions">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy || !answerText.trim()}
+                      onClick={() => setConfirmSubmit(true)}
+                    >
+                      {isSubmitted ? '重新提交' : '提交答案'}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="submission-progress">
+                <h3>提交进度</h3>
+                <div className="submission-progress-list">
+                  {snapshot.players.map((player) => {
+                    const sub = snapshot.submissions[player.id];
+                    const status = sub?.status ?? 'draft';
+                    const attempts = Math.max(1, sub?.submitCount ?? 1);
+                    const statusText = status === 'locked'
+                      ? `已提交 · ${attempts} 次`
+                      : status === 'skip'
+                        ? '已跳过'
+                        : status === 'missing'
+                          ? '缺交'
+                          : '未提交';
+                    return (
+                      <div className="standing-row" key={player.id}>
+                        <span className="standing-player">
+                          <MemberAvatar name={player.nickname} color={player.color} online={player.online} size="sm" />
+                          <span>{player.nickname}</span>
+                        </span>
+                        <span className={`sub-status sub-${status}`}>{statusText}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {canTriggerReveal && (
+                  <div className="submission-reveal-foot">
+                    {!me.isHost && !hostOnline && (
+                      <p className="drawer-subtitle reveal-hint">房主当前离线，在线成员可代为揭晓真相</p>
+                    )}
+                    <button
+                      type="button"
+                      className="btn primary full"
+                      disabled={busy || revealing || !canReveal}
+                      title={canReveal ? '' : '等待所有在线成员完成提交'}
+                      onClick={() => {
+                        setRevealing(true);
+                        void run('result:reveal').finally(() => setRevealing(false));
+                      }}
+                    >
+                      {revealing ? '正在评分并揭晓…' : '揭晓真相'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </aside>
       )}
     </div>
   );

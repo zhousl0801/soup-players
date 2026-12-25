@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
-import type { AnswerType, FinalDraft, HostMode } from '../shared/contracts.js';
+import { HINT_FOCUS_OPTIONS, type AnswerType, type FinalDraft, type HintFocus, type HostMode, type RubricMatchStatus } from '../shared/contracts.js';
 import type { StoryDefinition } from './content.js';
 
 /** Read a secret from a *_FILE path (e.g. Docker secret /run/secrets/*) first, then fall back to direct env var. */
@@ -59,12 +59,37 @@ export interface EvaluateSubmissionsRequest {
 
 export interface SemanticEvaluation {
   matchedIds: string[];
+  itemStatuses?: Record<string, RubricMatchStatus>;
+  contradictionPenalty?: 0 | 5 | 15;
+  contradictionNote?: string;
   feedback?: string;
+}
+
+export interface HintGenerationRequest {
+  level: 1 | 2 | 3;
+  focus: HintFocus;
+  story: Pick<StoryDefinition, 'storyId' | 'title' | 'noodle' | 'answer'>;
+  factOptions: Array<{ factId: string; type: string; statement: string; covered: boolean }>;
+  rubric: Array<{ id: string; kind: 'fact' | 'causal'; core: boolean; reverse: boolean; label: string }>;
+  publicHistory: Array<{ questionId: string; number: number; question: string; answer: string; answerType: AnswerType }>;
+  previousHints: Array<{ level: 1 | 2 | 3; text: string; focusLabel?: string }>;
+  fallbackHint: string;
+  signal?: AbortSignal;
+  consumeRetryBudget?: () => boolean;
+}
+
+export interface GeneratedHint {
+  text: string;
+  focusLabel?: string;
+  refQuestionId?: string;
+  refQuestionNumber?: number;
+  source: 'ai' | 'fallback';
 }
 
 export interface HostAdapter {
   understand(request: UnderstandRequest): Promise<QuestionUnderstanding>;
   evaluateSubmissions?(request: EvaluateSubmissionsRequest): Promise<Record<string, SemanticEvaluation>>;
+  generateHint?(request: HintGenerationRequest): Promise<GeneratedHint>;
 }
 
 export class HostError extends Error {
@@ -87,10 +112,41 @@ const understandingSchema = z.object({
 const evaluationResponseSchema = z.object({
   evaluations: z.array(z.object({
     playerId: z.string().min(1).max(100),
-    matchedIds: z.array(z.string().max(100)).max(50),
+    matchedIds: z.array(z.string().max(100)).max(50).optional(),
+    itemGrades: z.array(z.object({
+      id: z.string().min(1).max(100),
+      status: z.enum(['full', 'partial', 'miss']),
+    }).strict()).max(50).optional(),
+    contradictionPenalty: z.union([z.literal(0), z.literal(5), z.literal(15)]).optional(),
+    contradictionNote: z.string().max(80).nullable().optional(),
     feedback: z.string().max(200).optional(),
   }).strict()).max(16),
 }).strict();
+
+const hintResponseSchema = z.object({
+  text: z.string().min(6).max(160),
+  focusLabel: z.string().max(20).optional(),
+  refQuestionNumber: z.number().int().positive().nullable().optional(),
+}).strict();
+
+function compactAlphaNum(value: string): string {
+  return value.replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function containsLongTruthExcerpt(hintText: string, truth: string): boolean {
+  const cleanHint = compactAlphaNum(hintText);
+  const cleanTruth = compactAlphaNum(truth);
+  const windowSize = 18;
+  if (cleanHint.length < windowSize || cleanTruth.length < windowSize) return false;
+  for (let i = 0; i <= cleanHint.length - windowSize; i += 1) {
+    if (cleanTruth.includes(cleanHint.slice(i, i + windowSize))) return true;
+  }
+  return false;
+}
+
+function hintFocusName(focus: HintFocus): string {
+  return HINT_FOCUS_OPTIONS.find((item) => item.id === focus)?.label ?? '主理人判断';
+}
 
 /** Deterministic offline adapter used for development and explicit no-key fallback. */
 export class RuleDemoHost implements HostAdapter {
@@ -258,15 +314,20 @@ export class OpenAICompatibleHost implements HostAdapter {
         {
           role: 'system',
           content: [
-            '你是海龟汤评分裁判，只输出严格 JSON，不要输出额外解释或 Markdown。',
-            '返回格式：{ "evaluations": [{ "playerId": string, "matchedIds": string[], "feedback": string }] }。',
+            '你是严谨公允、擅长局后复盘的海龟汤评分裁判。只输出严格 JSON，不要输出额外解释或 Markdown。',
+            '返回格式：{ "evaluations": [{ "playerId": string, "itemGrades": [{ "id": string, "status": "full"|"partial"|"miss" }], "contradictionPenalty": 0|5|15, "contradictionNote"?: string|null, "feedback": string }] }。',
             '评分规则：',
-            '1. 对每一位玩家，依据 story.noodle、story.answer 和 rubric（id/kind/label/keys），按语义理解判断玩家提交内容是否准确还原了对应要点。',
-            '2. 同义改写或等价表述（如“船只失事”等价于“海难”，“误食同伴的肉”等价于“人肉”）应算命中。',
-            '3. 否定、否认、质疑或相反事实（如“没有遭遇海难”“并未吃过人肉”“不是自杀”）绝不能算命中！',
-            '4. 只复述汤面表面信息而未还原真相的要点不算命中。',
-            '5. matchedIds 只能从给定 rubric[].id 中选取，无命中则为空数组。',
-            '6. feedback 用不超过 40 字的一句话客观简洁点评还原得失。',
+            '1. 对每一位玩家，依据 story.noodle、story.answer 和 rubric（id/kind/label/keys），按语义理解逐项评定三档状态：',
+            '   - "full"：准确还原了该要点的核心语义（同义改写或等价表述算 full，如“船只失事”等价于“海难”，“误食同伴的肉”等价于“人肉”）。',
+            '   - "partial"：方向沾边或只答出一半细节/表述较模糊，但明显朝向正确答案。',
+            '   - "miss"：未提及、仅复述汤面表面信息，或写出否定/相反事实（如“并未吃过人肉”“不是自杀”绝不能算 full 或 partial）。',
+            '2. itemGrades 中的 id 必须严格来自给定 rubric[].id。',
+            '3. 反押宝/错答检查 contradictionPenalty：',
+            '   - 0：整体推理逻辑一致，无明显与真相冲突的脑补。',
+            '   - 5：夹带次要的跑偏脑补，但不影响主线方向。',
+            '   - 15：明显自相矛盾、罗列多个平行猜想押宝，或核心人物/死因/手法张冠李戴。',
+            '   - 若 contradictionPenalty > 0，用 contradictionNote（≤ 32 字）点出哪处跑偏或押宝；为 0 时填 null。',
+            '4. feedback 用 1 句自然像真人复盘的中文点评（≤ 48 字），肯定抓准的亮点并指出差在哪一步。',
           ].join('\n'),
         },
         {
@@ -289,7 +350,7 @@ export class OpenAICompatibleHost implements HostAdapter {
       {
         signal: request.signal,
         consumeRetryBudget: request.consumeRetryBudget,
-        maxTokens: Math.max(this.config.maxTokens, 1000),
+        maxTokens: Math.max(this.config.maxTokens, 1200),
       },
     );
     const validated = evaluationResponseSchema.safeParse(parsed);
@@ -299,14 +360,106 @@ export class OpenAICompatibleHost implements HostAdapter {
     const result: Record<string, SemanticEvaluation> = {};
     for (const entry of validated.data.evaluations) {
       if (!allowedPlayerIds.has(entry.playerId)) continue;
-      const matchedIds = [...new Set(entry.matchedIds.filter((id) => allowedRubricIds.has(id)))];
+      const itemStatuses: Record<string, RubricMatchStatus> = {};
+      const hasItemGrades = Boolean(entry.itemGrades?.length);
+      if (entry.itemGrades?.length) {
+        for (const grade of entry.itemGrades) {
+          if (allowedRubricIds.has(grade.id)) {
+            itemStatuses[grade.id] = grade.status;
+          }
+        }
+      } else if (entry.matchedIds?.length) {
+        for (const id of entry.matchedIds) {
+          if (allowedRubricIds.has(id)) itemStatuses[id] = 'full';
+        }
+      }
+      const matchedIds = Object.entries(itemStatuses)
+        .filter(([, status]) => status === 'full')
+        .map(([id]) => id);
+      const contradictionPenalty = entry.contradictionPenalty ?? 0;
+      const contradictionNote = contradictionPenalty > 0 && typeof entry.contradictionNote === 'string' && entry.contradictionNote.trim()
+        ? entry.contradictionNote.trim().slice(0, 60)
+        : undefined;
       const feedback = entry.feedback?.trim().slice(0, 80);
       result[entry.playerId] = {
         matchedIds,
+        ...(hasItemGrades && Object.keys(itemStatuses).length > 0 ? { itemStatuses } : {}),
+        ...(contradictionPenalty > 0 ? { contradictionPenalty } : {}),
+        ...(contradictionNote ? { contradictionNote } : {}),
         ...(feedback ? { feedback } : {}),
       };
     }
     return result;
+  }
+
+  async generateHint(request: HintGenerationRequest): Promise<GeneratedHint> {
+    const levelDirective = request.level === 1
+      ? '当前为 L1（盲区指路）：只指出玩家在 publicHistory 中尚未触及的一个关键视角或提问方向；严禁泄露真相中的具体身份、物品真相、作案手法或核心反转。'
+      : request.level === 2
+        ? '当前为 L2（复盘串联）：优先从 publicHistory 中找出 1 条已被问出、却被忽视或值得换角度深挖的问答（填写其 number 到 refQuestionNumber），指出它背后值得追问的联系或误区；若 publicHistory 较少，则给出中度聚焦方向。仍严禁直接揭晓因果结论或反转答案。'
+        : '当前为 L3（临门一脚）：针对尚未还原的核心因果或关键反转，把思考范围收窄到玩家再问 1–2 个是非问题就能推破真相的程度；可以明确点出最关键的追问切口，但绝不能直接说出结局或复述汤底原文。';
+    const focusDirective = request.focus === 'auto'
+      ? '玩家未指定焦点，请综合已覆盖事实与未覆盖要点自行判断当前最有价值的切入点。'
+      : `玩家希望优先聚焦于「${hintFocusName(request.focus)}」方向；若该方向已基本问透，请一句话顺带提醒并引导转向当前最关键的未解盲区。`;
+    const parsed = await this.requestJsonCompletion(
+      [
+        {
+          role: 'system',
+          content: [
+            '你是经验老到的海龟汤主理人，正在应玩家请求给出一条精炼、克制、不剧透汤底的点拨。只输出严格 JSON，不要 Markdown 或多余字段。',
+            '返回格式：{ "text": string, "focusLabel"?: string, "refQuestionNumber"?: number | null }。',
+            '规则：',
+            `1. ${levelDirective}`,
+            `2. ${focusDirective}`,
+            '3. 仔细核对 publicHistory 和 factOptions(covered=true)，绝对不要提示玩家早已问出来的事实，也绝不要重复 previousHints 的方向。',
+            '4. text 控制在 15–80 个中文字符，语气自然沉稳，直接给出可执行的思考或提问切口；禁止说“你们很接近了”“加油”等空话，严禁照抄 story.answer 原句。',
+            '5. focusLabel 为 2–6 字短标签（例如“时间跨度”“人物身份”“物品用途”）。',
+            '6. refQuestionNumber 仅在你明确引用 publicHistory 中某条已有问答时填写对应的数字编号，否则填 null。',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            level: request.level,
+            focus: request.focus,
+            story: request.story,
+            factOptions: request.factOptions,
+            rubric: request.rubric,
+            publicHistory: request.publicHistory.map(({ number, question, answer, answerType }) => ({
+              number,
+              question,
+              answer,
+              answerType,
+            })),
+            previousHints: request.previousHints,
+          }),
+        },
+      ],
+      {
+        signal: request.signal,
+        consumeRetryBudget: request.consumeRetryBudget,
+        maxTokens: Math.max(this.config.maxTokens, 1000),
+      },
+    );
+    const validated = hintResponseSchema.safeParse(parsed);
+    if (!validated.success) throw new HostError('AI_INVALID_OUTPUT', '模型提示结果不符合契约');
+    const text = validated.data.text.trim().replace(/\s+/g, ' ').slice(0, 100);
+    if (text.length < 8) throw new HostError('AI_INVALID_OUTPUT', '模型提示过短');
+    const previousSet = new Set(request.previousHints.map((item) => item.text.trim().replace(/\s+/g, ' ')));
+    if (previousSet.has(text)) throw new HostError('AI_INVALID_OUTPUT', '模型提示与历史提示重复');
+    if (containsLongTruthExcerpt(text, request.story.answer)) {
+      throw new HostError('AI_INVALID_OUTPUT', '模型提示涉嫌直接泄露汤底');
+    }
+    const focusLabel = validated.data.focusLabel?.trim().slice(0, 10) || undefined;
+    const matchedRef = typeof validated.data.refQuestionNumber === 'number'
+      ? request.publicHistory.find((item) => item.number === validated.data.refQuestionNumber)
+      : undefined;
+    return {
+      text,
+      ...(focusLabel ? { focusLabel } : {}),
+      ...(matchedRef ? { refQuestionId: matchedRef.questionId, refQuestionNumber: matchedRef.number } : {}),
+      source: 'ai',
+    };
   }
 }
 
@@ -412,6 +565,15 @@ export class HostScheduler {
     const fn = this.adapter.evaluateSubmissions;
     if (!fn) return null;
     const timeoutMs = Math.min(this.timeoutMs, 8_000);
+    return this.runWithBudget(timeoutMs, (context) =>
+      fn.call(this.adapter, { ...request, ...context }),
+    );
+  }
+
+  async generateHint(request: HintGenerationRequest): Promise<GeneratedHint | null> {
+    const fn = this.adapter.generateHint;
+    if (!fn) return null;
+    const timeoutMs = Math.min(this.timeoutMs, 15_000);
     return this.runWithBudget(timeoutMs, (context) =>
       fn.call(this.adapter, { ...request, ...context }),
     );

@@ -564,7 +564,7 @@ test('addClue 同一 sourceQuestionId 幂等防重', async () => {
   assert.equal(room.clues.length, 3);
 });
 
-test('连续 3 次非推进回答触发卡壳自动提示，多事实 coveredFactIds 推进里程碑，复核修正不改旧回答', async () => {
+test('连续非推进回答不再触发自动提示，独立复核修正不改旧回答并更新 decisions', async () => {
   const story = STORIES[0]!;
   const service = new RoomService(new MemoryRoomRepository(), () => 0);
   const { room, player: host } = await service.create('房主', 'h-stuck');
@@ -585,17 +585,14 @@ test('连续 3 次非推进回答触发卡壳自动提示，多事实 coveredFac
     }, []);
     await service.completeQuestion(room.code, q.questionId, res);
   }
-  const hintsAfter3 = room.timeline.filter((event) => event.type === 'hint' && event.trigger === 'auto');
-  assert.equal(hintsAfter3.length, 1);
-  assert.equal(hintsAfter3[0]?.type === 'hint' && hintsAfter3[0].level, 1);
+  assert.equal(room.timeline.filter((event) => event.type === 'hint').length, 0);
 
-  // 第 4 次非推进回答不应立即重复推送 M2
   const q4 = await service.askQuestion(host.id, 'stuck-3', '卡壳问题 3');
   await service.completeQuestion(room.code, q4.questionId, adjudicate(story, q4.questionId, {
     subQuestions: ['卡壳问题 3'], candidateFactIds: [], polarity: 'affirmative', compound: false,
     falsePremise: false, premises: [], uncertainty: 0.5, directAnswer: 'premise',
   }, []));
-  assert.equal(room.timeline.filter((event) => event.type === 'hint' && event.trigger === 'auto').length, 1);
+  assert.equal(room.timeline.filter((event) => event.type === 'hint').length, 0);
 
   // 独立复核修正：旧回答文本不变，新增 corrected 记录并更新 decisions
   await service.beginChallenge(host.id, 'ch-q4', q4.questionId);
@@ -604,6 +601,7 @@ test('连续 3 次非推进回答触发卡壳自动提示，多事实 coveredFac
     compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
   }, [], { reviewMode: true });
   await service.completeChallenge(room.code, q4.questionId, correctedDecision);
+  assert.equal(room.timeline.filter((event) => event.type === 'hint').length, 0);
   const oldAnswer = room.timeline.find((event) => event.type === 'answer' && event.questionId === q4.questionId);
   assert.equal(oldAnswer?.type === 'answer' && oldAnswer.answerType, 'premise');
   const correction = room.timeline.find((event) => event.type === 'correction' && event.questionId === q4.questionId);
@@ -848,4 +846,98 @@ test('大厅同名离线非房主重进自动回收旧席位，房主可手动�
   await service.disconnect(host.id, 'h-ghost');
   await service.join(room.code, 'Coco', 'impostor-conn');
   assert.equal(room.players.some((player) => player.id === host.id && player.isHost), true);
+});
+
+test('新版评分：个人提交快照消除提示连坐、支持三档语义与错答扣分、先手顿悟加分及过程称号', async () => {
+  const sea = STORIES[0]!;
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: earlyHost } = await service.create('早交房主', 'h-new-score');
+  const { player: lateGuest } = await service.join(room.code, '后交访客', 'g-new-score');
+  await service.startGame(earlyHost.id, 'sg-ns', sea.storyId);
+
+  // 第 1 问：房主首次撬开 ST-SEA.f01 并收录为已确认线索
+  const q1 = await service.askQuestion(earlyHost.id, 'ns-q1', '多年前有海难吗？');
+  await service.completeQuestion(room.code, q1.questionId, adjudicate(sea, q1.questionId, {
+    subQuestions: ['多年前有海难吗？'], candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1,
+  }, []));
+  await service.addClue(earlyHost.id, 'ns-clue1', {
+    kind: 'fact', category: '时间', title: '#Q1 多年前有海难吗？ → 是。', sourceQuestionId: q1.questionId,
+  });
+
+  // 房主在 0 提示、第 1 问后就锁定提交
+  await service.lockSubmission(earlyHost.id, 'ns-lock-early', {
+    event: '海难中误食同伴肉，多年后尝到真汤味道不同愧疚自杀', people: '', motive: '', twist: '',
+  });
+
+  // 之后访客继续问了 3 问（其中第 2 问撬开 ST-SEA.f03），并消耗 2 次提示
+  const q2 = await service.askQuestion(lateGuest.id, 'ns-q2', '当时有同伴吗？');
+  await service.completeQuestion(room.code, q2.questionId, adjudicate(sea, q2.questionId, {
+    subQuestions: ['当时有同伴吗？'], candidateFactIds: ['ST-SEA.f03'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1,
+  }, []));
+  const q3 = await service.askQuestion(lateGuest.id, 'ns-q3', '天气有关吗？');
+  await service.completeQuestion(room.code, q3.questionId, { type: 'irrelevant', text: '无关。' });
+  const q4 = await service.askQuestion(lateGuest.id, 'ns-q4', '味道不同吗？');
+  await service.completeQuestion(room.code, q4.questionId, adjudicate(sea, q4.questionId, {
+    subQuestions: ['味道不同吗？'], candidateFactIds: ['ST-SEA.f05'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1,
+  }, []));
+
+  for (let i = 1; i <= 2; i += 1) {
+    await service.requestHint(lateGuest.id, `ns-hreq-${i}`);
+    await service.confirmHint(earlyHost.id, `ns-hconf-${i}`);
+  }
+
+  // 访客在第 4 问且已用 2 次提示后才提交
+  await service.lockSubmission(lateGuest.id, 'ns-lock-late', {
+    event: '可能海难吃了同伴，也可能是餐厅下毒谋杀', people: '', motive: '', twist: '',
+  });
+
+  await service.reveal(earlyHost.id, 'ns-reveal', {
+    [earlyHost.id]: {
+      matchedIds: ['F1', 'F2', 'C1', 'R1'],
+      itemStatuses: { F1: 'full', F2: 'full', C1: 'full', R1: 'full', F3: 'partial' }, // 15+15+35+20+8 = 93
+      contradictionPenalty: 0,
+      feedback: '核心因果与反转一击命中，味道细节略简。',
+    },
+    [lateGuest.id]: {
+      matchedIds: ['F1', 'F2'],
+      itemStatuses: { F1: 'full', F2: 'full', C1: 'partial', R1: 'partial', F3: 'miss' }, // 15+15+18+10 = 58
+      contradictionPenalty: 15,
+      contradictionNote: '同时押宝了餐厅下毒谋杀的冲突猜想',
+      feedback: '方向沾边，但夹带了互相矛盾的猜想。',
+    },
+  });
+
+  const result = room.result!;
+  assert.equal(result.hintCount, 2);
+  assert.equal(result.totalQuestions, 4);
+  assert.equal(result.keyMoments?.length, 3);
+
+  const earlyRow = result.rows.find((row) => row.playerId === earlyHost.id)!;
+  const lateRow = result.rows.find((row) => row.playerId === lateGuest.id)!;
+
+  // 房主在 0 提示时锁定，不受后续 2 次提示连坐；并且早 3 问锁定获得 +4 先手顿悟补偿
+  assert.equal(earlyRow.hintsUsedAtSubmit, 0);
+  assert.equal(earlyRow.precisionScore, 100);
+  assert.equal(earlyRow.contentScore, 93);
+  assert.equal(earlyRow.earlyBonus, 4);
+  assert.equal(earlyRow.score, 97);
+  assert.equal(earlyRow.items.find((item) => item.id === 'F3')?.matchStatus, 'partial');
+  assert.equal(earlyRow.items.find((item) => item.id === 'F3')?.earnedWeight, 8);
+
+  // 访客在 2 提示后锁定（精准分 90），且含 15 分错答扣分：round((58 - 15) * 0.9) = 39
+  assert.equal(lateRow.hintsUsedAtSubmit, 2);
+  assert.equal(lateRow.precisionScore, 90);
+  assert.equal(lateRow.contradictionPenalty, 15);
+  assert.equal(lateRow.contradictionNote, '同时押宝了餐厅下毒谋杀的冲突猜想');
+  assert.equal(lateRow.score, 39);
+
+  // 高光称号：最佳推理、破冰神探（访客撬开 2 条 > 房主 1 条）、一眼洞穿（房主）、细节捕手（房主）
+  assert.equal(result.awards?.find((a) => a.id === 'best_deduction')?.playerId, earlyHost.id);
+  assert.equal(result.awards?.find((a) => a.id === 'icebreaker')?.playerId, lateGuest.id);
+  assert.equal(result.awards?.find((a) => a.id === 'sharp_insight')?.playerId, earlyHost.id);
+  assert.equal(result.awards?.find((a) => a.id === 'clue_hunter')?.playerId, earlyHost.id);
+  assert.ok(result.roundSummary?.includes('早交房主'));
 });

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { adjudicate, AdjudicationConflict, type DecisionRecord } from '../src/server/ai/adjudicator';
-import { buildUnderstandRequest } from '../src/server/ai/context';
+import { buildHintRequest, buildUnderstandRequest } from '../src/server/ai/context';
 import { STORIES } from '../src/server/content';
 import { createHostFromEnv, HostError, HostScheduler, OpenAICompatibleHost, readSecretEnv, type HostAdapter, type QuestionUnderstanding } from '../src/server/host';
 import { MemoryRoomRepository } from '../src/server/repository';
@@ -521,4 +521,119 @@ test('HostScheduler 排队等待计入整体截止时间，超时不消耗请求
   releaseFirst();
   await firstPromise.catch(() => undefined);
   scheduler.close();
+});
+
+test('AI 动态提示严格遵守白名单、映射真实 #Qn 锚点并拦截照抄汤底与重复提示', async (t) => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-hint');
+  const { player: guest } = await service.join(room.code, '访客', 'g-hint');
+  await service.startGame(host.id, 'sg-hint', story.storyId);
+  await service.sendDiscussion(host.id, 'd-secret', '讨论区机密词不应入模');
+  await service.addClue(guest.id, 'h-secret', { kind: 'hypothesis', category: '其他', title: '假设区机密词不应入模' });
+  await service.saveDraft(guest.id, 'draft-secret', { event: '私人草案机密词不应入模', people: '', motive: '', twist: '' });
+
+  const q1 = await service.askQuestion(host.id, 'q-hint-1', '多年前有海难吗？');
+  await service.completeQuestion(room.code, q1.questionId, adjudicate(story, q1.questionId, understanding(), []));
+
+  const hintReq = buildHintRequest(room, 2, 'people');
+  const serialized = JSON.stringify(hintReq);
+  assert.equal(serialized.includes('讨论区机密词不应入模'), false);
+  assert.equal(serialized.includes('假设区机密词不应入模'), false);
+  assert.equal(serialized.includes('私人草案机密词不应入模'), false);
+  assert.equal(hintReq.factOptions.find((item) => item.factId === 'ST-SEA.f01')?.covered, true);
+  assert.equal(hintReq.publicHistory.length, 1);
+  assert.equal(hintReq.publicHistory[0]?.number, 1);
+
+  const adapter = new OpenAICompatibleHost({ apiKey: 'test-only', baseURL: 'http://model.test/v1', model: 'test-model', maxTokens: 400 });
+
+  // 1. 合法生成 + 真实 #Q1 映射
+  const okMock = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          text: '既然已经确认了 #Q1 的背景，可以追问当时陪在他身边的同行者发生了什么。',
+          focusLabel: '人物关系',
+          refQuestionNumber: 1,
+        }),
+      },
+    }],
+  }), { status: 200 }));
+  const generated = await adapter.generateHint(hintReq);
+  okMock.mock.restore();
+  assert.equal(generated.source, 'ai');
+  assert.equal(generated.focusLabel, '人物关系');
+  assert.equal(generated.refQuestionId, q1.questionId);
+  assert.equal(generated.refQuestionNumber, 1);
+
+  // 2. 伪造不存在的 #Q99 时静默丢弃引用但保留有效提示
+  const fakeRefMock = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          text: '不妨对比一下这次在餐厅里尝到的味道和记忆中是否一致。',
+          focusLabel: '味道差异',
+          refQuestionNumber: 99,
+        }),
+      },
+    }],
+  }), { status: 200 }));
+  const cleaned = await adapter.generateHint(hintReq);
+  fakeRefMock.mock.restore();
+  assert.equal(cleaned.refQuestionId, undefined);
+  assert.equal(cleaned.refQuestionNumber, undefined);
+
+  // 3. 直接照抄汤底长原文片段被防剧透护栏拦截
+  const spoilerMock = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          text: '真相是同伴受伤濒死割下自己的肉喂给他谎称那是海龟肉，所以他自杀了。',
+          focusLabel: '剧透测试',
+          refQuestionNumber: null,
+        }),
+      },
+    }],
+  }), { status: 200 }));
+  await assert.rejects(
+    adapter.generateHint(hintReq),
+    (error: unknown) => error instanceof HostError && error.code === 'AI_INVALID_OUTPUT',
+  );
+  spoilerMock.mock.restore();
+});
+
+test('OpenAICompatibleHost.evaluateSubmissions 支持新协议三档 itemGrades 与错答扣分', async (t) => {
+  const adapter = new OpenAICompatibleHost({ apiKey: 'test-only', baseURL: 'http://model.test/v1', model: 'test-model', maxTokens: 600 });
+  const mock = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          evaluations: [{
+            playerId: 'p1',
+            itemGrades: [
+              { id: 'F1', status: 'full' },
+              { id: 'F2', status: 'partial' },
+              { id: 'C1', status: 'miss' },
+              { id: 'INVALID_ID', status: 'full' },
+            ],
+            contradictionPenalty: 15,
+            contradictionNote: '额外押宝了餐厅投毒的冲突假设',
+            feedback: '抓住了海难背景，但夹带了互相冲突的猜想。',
+          }],
+        }),
+      },
+    }],
+  }), { status: 200 }));
+
+  const evaluated = await adapter.evaluateSubmissions({
+    story: { storyId: story.storyId, title: story.title, noodle: story.noodle, answer: story.answer },
+    rubric: story.rubric.map((item) => ({ ...item, label: rubricItemLabel(story, item) })),
+    submissions: [{ playerId: 'p1', draft: { event: '海难和投毒', people: '', motive: '', twist: '' } }],
+  });
+  mock.mock.restore();
+
+  assert.deepEqual(evaluated.p1?.matchedIds, ['F1']);
+  assert.deepEqual(evaluated.p1?.itemStatuses, { F1: 'full', F2: 'partial', C1: 'miss' });
+  assert.equal(evaluated.p1?.contradictionPenalty, 15);
+  assert.equal(evaluated.p1?.contradictionNote, '额外押宝了餐厅投毒的冲突假设');
+  assert.equal(evaluated.p1?.feedback, '抓住了海难背景，但夹带了互相冲突的猜想。');
 });

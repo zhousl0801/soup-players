@@ -2,8 +2,11 @@ import type {
   CandidateView,
   ClueView,
   FinalDraft,
+  HintFocus,
+  KeyMoment,
   LobbyStage,
   PlayerView,
+  ResultAward,
   ResultRow,
   RoomPhase,
   RevealStage,
@@ -22,6 +25,9 @@ export interface HintRequestInternal {
   level: 1 | 2 | 3;
   requesterId: string;
   confirmedIds: string[];
+  rejectedIds?: string[];
+  focus?: HintFocus;
+  status?: 'voting' | 'generating';
 }
 
 export interface PlayerInternal extends PlayerView {
@@ -33,6 +39,8 @@ export interface SubmissionInternal {
   status: 'draft' | 'locked' | 'skip' | 'missing';
   draft: FinalDraft;
   submitCount?: number;
+  hintsUsedAtSubmit?: number;
+  questionsAtSubmit?: number;
 }
 
 export interface ResultInternal {
@@ -43,6 +51,11 @@ export interface ResultInternal {
   rows: ResultRow[];
   winnerIds: string[];
   rubricVersion: string;
+  hintCount?: number;
+  totalQuestions?: number;
+  roundSummary?: string;
+  awards?: ResultAward[];
+  keyMoments?: KeyMoment[];
 }
 
 export interface RoomInternal {

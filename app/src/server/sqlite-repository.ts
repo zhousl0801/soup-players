@@ -163,6 +163,8 @@ export class SQLiteRoomRepository implements RoomRepository {
       const payload = {
         ...submission.draft,
         ...(submission.submitCount ? { submitCount: submission.submitCount } : {}),
+        ...(typeof submission.hintsUsedAtSubmit === 'number' ? { hintsUsedAtSubmit: submission.hintsUsedAtSubmit } : {}),
+        ...(typeof submission.questionsAtSubmit === 'number' ? { questionsAtSubmit: submission.questionsAtSubmit } : {}),
       };
       submissionStatement.run(room.code, playerId, submission.status, JSON.stringify(payload));
     }
@@ -236,9 +238,19 @@ export class SQLiteRoomRepository implements RoomRepository {
         creatorId: String(clue.creator_id),
       })),
       submissions: Object.fromEntries(submissions.map((submission) => {
-        const parsed = JSON.parse(submission.draft_json) as Partial<FinalDraft> & { submitCount?: unknown };
+        const parsed = JSON.parse(submission.draft_json) as Partial<FinalDraft> & {
+          submitCount?: unknown;
+          hintsUsedAtSubmit?: unknown;
+          questionsAtSubmit?: unknown;
+        };
         const rawCount = typeof parsed.submitCount === 'number' && Number.isFinite(parsed.submitCount) && parsed.submitCount >= 0
           ? Math.floor(parsed.submitCount)
+          : undefined;
+        const hintsUsedAtSubmit = typeof parsed.hintsUsedAtSubmit === 'number' && Number.isFinite(parsed.hintsUsedAtSubmit) && parsed.hintsUsedAtSubmit >= 0
+          ? Math.floor(parsed.hintsUsedAtSubmit)
+          : undefined;
+        const questionsAtSubmit = typeof parsed.questionsAtSubmit === 'number' && Number.isFinite(parsed.questionsAtSubmit) && parsed.questionsAtSubmit >= 0
+          ? Math.floor(parsed.questionsAtSubmit)
           : undefined;
         const submitCount = rawCount ?? (submission.status === 'locked' ? 1 : 0);
         const draft: FinalDraft = {
@@ -247,7 +259,13 @@ export class SQLiteRoomRepository implements RoomRepository {
           motive: typeof parsed.motive === 'string' ? parsed.motive : '',
           twist: typeof parsed.twist === 'string' ? parsed.twist : '',
         };
-        return [submission.player_id, { status: submission.status, draft, submitCount }];
+        return [submission.player_id, {
+          status: submission.status,
+          draft,
+          submitCount,
+          ...(hintsUsedAtSubmit !== undefined ? { hintsUsedAtSubmit } : {}),
+          ...(questionsAtSubmit !== undefined ? { questionsAtSubmit } : {}),
+        }];
       })),
       result: row.result_json ? JSON.parse(String(row.result_json)) : null,
       roomScores: JSON.parse(String(row.room_scores_json)),

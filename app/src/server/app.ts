@@ -237,6 +237,38 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
     timer.unref();
   }
 
+  function scheduleHint(code: string, level: 1 | 2 | 3, expectedRoundId: string | null): void {
+    const key = `hint:${code}:${expectedRoundId ?? ''}:${level}`;
+    if (inflight.has(key)) return;
+    inflight.add(key);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const work = rooms.hintWork(code, expectedRoundId);
+          let generated = null;
+          try {
+            generated = await scheduler.generateHint(work);
+          } catch (error: unknown) {
+            const reason = error instanceof HostError ? error.code : 'AI_UNAVAILABLE';
+            console.warn(JSON.stringify({ level: 'warn', message: 'host hint generation fell back', code: reason }));
+          }
+          await rooms.completeHint(code, generated, expectedRoundId);
+          await broadcast(code);
+        } catch (error: unknown) {
+          if (error instanceof DomainError && STALE_WORK_CODES.has(error.code)) {
+            return;
+          }
+          console.warn(JSON.stringify({ level: 'warn', message: 'host hint completion failed' }));
+          await rooms.completeHint(code, null, expectedRoundId).catch(() => undefined);
+          await broadcast(code);
+        } finally {
+          inflight.delete(key);
+        }
+      })();
+    }, 60);
+    timer.unref();
+  }
+
   const limits = new Map<string, number[]>();
   function allow(socket: GameSocket, key: string, limit: number, windowMs = 10_000): void {
     const mapKey = `${socket.id}:${key}`;
@@ -366,13 +398,36 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
       await broadcast(started.code);
       if (started.isNew) scheduleChallenge(started.code, started.questionId, started.roundId);
     });
-    for (const event of ['hint:request', 'hint:confirm', 'hint:cancel'] as const) {
-      register(socket, event, base, async (payload) => {
-        const action = event === 'hint:request' ? rooms.requestHint.bind(rooms) : event === 'hint:confirm' ? rooms.confirmHint.bind(rooms) : rooms.cancelHint.bind(rooms);
-        await action(socket.data.playerId, payload.commandId);
-        await broadcast(socket.data.roomCode);
+    const hintFocusSchema = z.enum(['auto', 'people', 'timeline', 'motive', 'anomaly']).optional();
+    register(socket, 'hint:request', base.extend({ focus: hintFocusSchema }), async (payload) => {
+      const deferDelivery = host.mode === 'openai-compatible';
+      const outcome = await rooms.requestHint(socket.data.playerId, payload.commandId, {
+        focus: payload.focus,
+        deferDelivery,
       });
-    }
+      await broadcast(outcome.code);
+      if (outcome.approved && deferDelivery) {
+        scheduleHint(outcome.code, outcome.level, outcome.roundId);
+      }
+    });
+    register(socket, 'hint:confirm', base, async (payload) => {
+      const deferDelivery = host.mode === 'openai-compatible';
+      const outcome = await rooms.confirmHint(socket.data.playerId, payload.commandId, {
+        deferDelivery,
+      });
+      await broadcast(outcome.code);
+      if (outcome.approved && deferDelivery) {
+        scheduleHint(outcome.code, outcome.level, outcome.roundId);
+      }
+    });
+    register(socket, 'hint:reject', base, async (payload) => {
+      await rooms.rejectHint(socket.data.playerId, payload.commandId);
+      await broadcast(socket.data.roomCode);
+    });
+    register(socket, 'hint:cancel', base, async (payload) => {
+      await rooms.cancelHint(socket.data.playerId, payload.commandId);
+      await broadcast(socket.data.roomCode);
+    });
     register(socket, 'clue:add', base.extend({
       title: z.string().max(140), category: z.string().max(10), kind: z.enum(['fact', 'hypothesis']), sourceQuestionId: z.string().uuid().optional(),
     }), async (payload) => {

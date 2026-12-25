@@ -52,6 +52,8 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     await expect(guest.locator('.msg-assistant-text')).toContainText('是。');
 
     await host.getByRole('button', { name: '提示 0/3' }).click();
+    await expect(host.getByRole('dialog', { name: '发起提示' })).toBeVisible();
+    await host.getByRole('dialog', { name: '发起提示' }).getByRole('button', { name: '发起提示' }).click();
     await guest.getByRole('button', { name: '确认提示' }).click();
     await expect(host.locator('.msg-hint-card')).toContainText('拆开问');
 
@@ -66,14 +68,16 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     await host.getByRole('button', { name: '揭晓真相' }).click();
 
     await expect(host.getByRole('heading', { name: '真相揭晓' })).toBeVisible();
-    await expect(host.locator('.truth-card')).toContainText('外婆自然死亡');
+    await expect(host.locator('.result-hint-pill').first()).toContainText('本局使用 1 次提示');
+    await expect(host.locator('.result-awards-grid')).toBeVisible();
+    await expect(host.locator('.truth-card')).toContainText('外婆年迈自然死亡');
     const scoreDetails = host.locator('.result-details-stack details').nth(1);
-    await scoreDetails.locator('summary').click();
+    await expect(scoreDetails).toHaveAttribute('open', '');
     const scoreCards = scoreDetails.locator('.score-row-card');
     await expect(scoreCards.nth(0)).toContainText('#1');
     await expect(scoreCards.nth(0)).toContainText('悬疑房主');
-    await expect(scoreCards.nth(0)).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
-    await expect(scoreCards.nth(0)).toContainText('100 分');
+    await expect(scoreCards.nth(0)).toContainText('内容 100 分 · 提交 1 次 · 精准分 95');
+    await expect(scoreCards.nth(0)).toContainText('95 分');
   } finally {
     await hostContext.close();
     await guestContext.close();

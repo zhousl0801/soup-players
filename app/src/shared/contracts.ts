@@ -26,6 +26,23 @@ export type AnswerType = 'yes' | 'no' | 'both' | 'irrelevant' | 'unknown' | 'spl
 export type HostMode = 'demo' | 'openai-compatible';
 export type TimelineTab = 'all' | 'question' | 'discussion' | 'system';
 export type ClueCategory = '人物' | '时间' | '地点' | '动机' | '手法' | '其他';
+export type HintFocus = 'auto' | 'people' | 'timeline' | 'motive' | 'anomaly';
+
+export const HINT_FOCUS_OPTIONS: ReadonlyArray<{ id: HintFocus; label: string }> = [
+  { id: 'auto', label: '主理人判断' },
+  { id: 'people', label: '人物关系' },
+  { id: 'timeline', label: '时间经过' },
+  { id: 'motive', label: '核心动机' },
+  { id: 'anomaly', label: '关键异常' },
+] as const;
+
+export const HINT_LEVEL_META: Record<1 | 2 | 3, { name: string; desc: string }> = {
+  1: { name: '盲区指路', desc: '指出尚未探索的方向，不剧透核心反转' },
+  2: { name: '复盘串联', desc: '结合已公开问答指出被忽略的异常或误区' },
+  3: { name: '临门一脚', desc: '收窄到核心反转的最后一层，仍保留自己推破的乐趣' },
+};
+
+export const HINT_PRECISION_PENALTY = 5;
 
 export interface PublicStory {
   storyId: string;
@@ -63,6 +80,8 @@ export interface SubmissionView {
   status: SubmissionStatus;
   draft?: FinalDraft;
   submitCount?: number;
+  hintsUsedAtSubmit?: number;
+  questionsAtSubmit?: number;
 }
 
 export interface DiscussionEvent {
@@ -114,6 +133,11 @@ export interface HintEvent {
   level: 1 | 2 | 3;
   text: string;
   trigger: 'auto' | 'manual';
+  focus?: HintFocus;
+  focusLabel?: string;
+  refQuestionId?: string;
+  refQuestionNumber?: number;
+  source?: 'ai' | 'fallback';
 }
 
 export interface ChallengeEvent {
@@ -143,6 +167,10 @@ export interface HintRequestView {
   level: 1 | 2 | 3;
   requesterId: string;
   confirmedIds: string[];
+  rejectedIds?: string[];
+  requiredVotes?: number;
+  focus?: HintFocus;
+  status?: 'voting' | 'generating';
 }
 
 export interface ClueView {
@@ -154,6 +182,8 @@ export interface ClueView {
   creatorId: string;
 }
 
+export type RubricMatchStatus = 'full' | 'partial' | 'miss';
+
 export interface RubricResultItem {
   id: string;
   kind: 'fact' | 'causal';
@@ -161,7 +191,34 @@ export interface RubricResultItem {
   reverse: boolean;
   weight: number;
   matched: boolean;
+  matchStatus?: RubricMatchStatus;
+  earnedWeight?: number;
   label?: string;
+}
+
+export interface PlayerContribution {
+  totalQuestions: number;
+  advancingQuestions: number;
+  keyHitCount: number;
+  keyHitNumbers: number[];
+  factClueCount: number;
+}
+
+export type ResultAwardId = 'best_deduction' | 'icebreaker' | 'sharp_insight' | 'clue_hunter';
+
+export interface ResultAward {
+  id: ResultAwardId;
+  title: string;
+  playerId: string;
+  detail: string;
+}
+
+export interface KeyMoment {
+  questionId: string;
+  questionNumber: number;
+  actorId: string;
+  questionText: string;
+  factStatement: string;
 }
 
 export interface ResultRow {
@@ -170,12 +227,18 @@ export interface ResultRow {
   draft: FinalDraft | null;
   score: number;
   contentScore?: number;
+  contradictionPenalty?: number;
+  contradictionNote?: string;
+  earlyBonus?: number;
   precisionScore?: number;
   submitCount?: number;
+  hintsUsedAtSubmit?: number;
+  questionsAtSubmit?: number;
   coreCausal: number;
   reverse: number;
   eligible: boolean;
   feedback?: string;
+  contribution?: PlayerContribution;
   items: RubricResultItem[];
 }
 
@@ -187,6 +250,11 @@ export interface ResultView {
   rows?: ResultRow[];
   winnerIds?: string[];
   rubricVersion: string;
+  hintCount?: number;
+  totalQuestions?: number;
+  roundSummary?: string;
+  awards?: ResultAward[];
+  keyMoments?: KeyMoment[];
 }
 
 export interface RoomSnapshot {
@@ -274,6 +342,10 @@ export interface StoryCommand extends CommandEnvelope {
   storyId: string;
 }
 
+export interface HintRequestCommand extends CommandEnvelope {
+  focus?: HintFocus;
+}
+
 export interface AckSuccess<T = undefined> {
   ok: true;
   data?: T;
@@ -313,8 +385,9 @@ export interface ClientToServerEvents {
   'question:same': (payload: SameQuestionCommand, ack: (result: Ack) => void) => void;
   'question:retry': (payload: SameQuestionCommand, ack: (result: Ack) => void) => void;
   'answer:challenge': (payload: SameQuestionCommand, ack: (result: Ack) => void) => void;
-  'hint:request': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'hint:request': (payload: HintRequestCommand, ack: (result: Ack) => void) => void;
   'hint:confirm': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'hint:reject': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'hint:cancel': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'clue:add': (payload: ClueCommand, ack: (result: Ack) => void) => void;
   'submission:save': (payload: SaveDraftCommand, ack: (result: Ack) => void) => void;

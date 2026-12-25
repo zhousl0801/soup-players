@@ -113,18 +113,23 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await titleToggle.click();
     await expect(host.locator('.case-pinned')).toContainText('男子走进一家餐厅');
 
-    // Submission drawer keyboard focus trap, single input, no draft/skip buttons, local draft persistence across reload & Escape close
+    // Submission tray opens below composer without blocking chat stream; single input, no draft/skip buttons, local draft persistence & Escape close
     const submissionTrigger = host.getByRole('button', { name: /提交答案/ });
     await submissionTrigger.focus();
     await host.keyboard.press('Enter');
     await expect(host.getByRole('button', { name: '关闭提交答案' })).toBeFocused();
+    await expect(host.locator('.drawer-mask')).toHaveCount(0);
+    const composerBox = await host.locator('.claude-composer').boundingBox();
+    const submissionTrayBox = await host.locator('.submission-drawer').boundingBox();
+    expect(composerBox && submissionTrayBox).toBeTruthy();
+    expect(submissionTrayBox!.y).toBeGreaterThanOrEqual(composerBox!.y + composerBox!.height - 2);
+    await expect(host.locator('.chat-scroll')).toBeVisible();
     await expect(host.locator('.submission-drawer')).not.toContainText('暂存草稿');
     await expect(host.locator('.submission-drawer').getByRole('button', { name: '跳过', exact: true })).toHaveCount(0);
     await expect(host.locator('.submission-drawer textarea')).toHaveCount(1);
-    await host.keyboard.press('Shift+Tab');
-    await expect(host.getByRole('textbox', { name: '你的推理答案' })).toBeFocused();
     await host.getByRole('textbox', { name: '你的推理答案' }).fill('临时本地草稿');
     await host.keyboard.press('Escape');
+    await expect(host.locator('.submission-drawer')).toHaveCount(0);
     await expect(submissionTrigger).toBeFocused();
     await submissionTrigger.click();
     await expect(host.getByRole('textbox', { name: '你的推理答案' })).toHaveValue('临时本地草稿');
@@ -150,12 +155,17 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await expect(host.locator('.msg-user-bubble.discussion')).toContainText('感觉和时间线有关');
     await expect(host.locator('.msg-user-row').filter({ hasText: '感觉和时间线有关' }).locator('.msg-user-avatar svg path')).toHaveAttribute('fill', '#7C8B74');
 
-    // Hint confirmation banner appears only when requested; hint card uses black Claude mark
+    // Hint focus popover & confirmation banner; smart fallback skips already-covered M1 and gives M2
     await expect(host.locator('.hint-banner')).toHaveCount(0);
     await host.getByRole('button', { name: '提示 0/3' }).click();
+    const hintDialog = host.getByRole('dialog', { name: '发起提示' });
+    await expect(hintDialog).toBeVisible();
+    await expect(hintDialog).toContainText('精准分 -5');
+    await hintDialog.getByRole('button', { name: '发起提示' }).click();
     await expect(guest.locator('.hint-banner')).toBeVisible();
+    await expect(guest.locator('.hint-banner')).toContainText('1/2 人同意');
     await guest.getByRole('button', { name: '确认提示' }).click();
-    await expect(host.locator('.msg-hint-card')).toContainText('先确认“之后”隔着多长时间。');
+    await expect(host.locator('.msg-hint-card')).toContainText('把过去的人物关系与这次用餐的经历分开提问。');
     await expect(host.locator('.msg-hint-card .claude-mark path')).toHaveAttribute('fill', '#1F1E1D');
     await expect(host.locator('.msg-hint-card')).not.toContainText('汤面');
 
@@ -177,8 +187,11 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await expect(host.locator('.clue-drawer select')).toHaveCount(0);
     await expect(host.getByRole('group', { name: '线索分类' }).locator('button')).toHaveCount(6);
     await expect(host.getByRole('button', { name: '关闭线索' })).toBeFocused();
-    await host.keyboard.press('Shift+Tab');
-    await expect(host.getByRole('group', { name: '线索分类' }).getByRole('button', { name: '其他' })).toBeFocused();
+    await expect(host.locator('.drawer-mask')).toHaveCount(0);
+    const clueTrayBox = await host.locator('.clue-drawer').boundingBox();
+    const composerBoxForClue = await host.locator('.claude-composer').boundingBox();
+    expect(clueTrayBox && composerBoxForClue).toBeTruthy();
+    expect(clueTrayBox!.y).toBeGreaterThanOrEqual(composerBoxForClue!.y + composerBoxForClue!.height - 2);
     await host.keyboard.press('Escape');
     await expect(host.locator('.clue-drawer')).toHaveCount(0);
     await expect(clueTrigger).toBeFocused();
@@ -278,29 +291,32 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await expect(reveal).toBeEnabled();
     await reveal.click();
 
-    // Direct truth & scores reveal with black host mark and 3 collapsed <details>
+    // Direct truth & scores reveal with black host mark, high-light awards, and score details expanded by default
     await expect(host.getByRole('heading', { name: '真相揭晓' })).toBeVisible();
     await expect(host.locator('.result-header .claude-mark path')).toHaveAttribute('fill', '#1F1E1D');
     await expect(host.locator('.result-summary')).toContainText('浏览器房主');
-    await expect(host.locator('.result-summary')).toContainText('100 分');
+    await expect(host.locator('.result-summary')).toContainText('95 分');
+    await expect(host.locator('.result-hint-pill').first()).toContainText('本局使用 1 次提示');
+    await expect(host.locator('.result-awards-grid')).toContainText('最佳推理');
+    await expect(host.locator('.result-awards-grid')).toContainText('破冰神探');
     await expect(host.locator('.truth-card')).toContainText('多年前男子与同伴流落海上');
     const details = host.locator('.result-details-stack details');
     await expect(details).toHaveCount(3);
-    for (let i = 0; i < 3; i += 1) {
-      await expect(details.nth(i)).not.toHaveAttribute('open', '');
-    }
+    await expect(details.nth(0)).not.toHaveAttribute('open', '');
+    await expect(details.nth(1)).toHaveAttribute('open', '');
+    await expect(details.nth(2)).not.toHaveAttribute('open', '');
     await details.nth(0).locator('summary').click();
     await expect(details.nth(0)).toContainText('多年前的海难中');
-    await details.nth(1).locator('summary').click();
+    await expect(details.nth(0)).toContainText('本局关键破局时刻');
     const scoreCards = details.nth(1).locator('.score-row-card');
     await expect(scoreCards).toHaveCount(2);
     await expect(scoreCards.nth(0)).toContainText('#1');
     await expect(scoreCards.nth(0)).toContainText('浏览器房主');
-    await expect(scoreCards.nth(0)).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
+    await expect(scoreCards.nth(0)).toContainText('内容 100 分 · 提交 1 次 · 精准分 95');
     await expect(scoreCards.nth(1)).toContainText('#2');
     await expect(scoreCards.nth(1)).toContainText('浏览器访客');
-    await expect(scoreCards.nth(1)).toContainText('内容 100 分 · 提交 2 次 · 精准分 90');
-    await expect(scoreCards.nth(1)).toContainText('90 分');
+    await expect(scoreCards.nth(1)).toContainText('内容 100 分 · 提交 2 次 · 精准分 85');
+    await expect(scoreCards.nth(1)).toContainText('85 分');
     const firstRubricText = await scoreCards.nth(0).locator('.rubric-items').innerText();
     expect(firstRubricText).toMatch(/(?:事实要点|关键因果|核心因果|核心反转)[^·\n]*·\s*权重 35/);
     expect(firstRubricText).toMatch(/(?:事实要点|关键因果|核心因果|核心反转)[^·\n]*·\s*权重 20/);
@@ -326,7 +342,7 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     // Reload recovery
     await host.reload();
     await expect(host.getByRole('heading', { name: '真相揭晓' })).toBeVisible();
-    await expect(host.locator('.result-summary')).toContainText('100 分');
+    await expect(host.locator('.result-summary')).toContainText('95 分');
 
     // Dissolve double confirm + home URL/localStorage cleanup
     const roomCode = new URL(host.url()).searchParams.get('room')!;
@@ -674,4 +690,76 @@ test('邀请链接优先写入剪贴板，兼容 HTTP，失败保留手动复制
   expect(await manual.evaluate((field: HTMLTextAreaElement) =>
     field.value.slice(field.selectionStart, field.selectionEnd))).toBe(link);
   await expect(page.locator('body > textarea')).toHaveCount(0);
+});
+
+test('聊天窗口仅在贴底时自动滚动，往上翻阅时显示「检查最新消息」并可一键回底', async ({ browser }) => {
+  const hostContext = await browser.newContext({ viewport: { width: 1280, height: 520 } });
+  const guestContext = await browser.newContext({ viewport: { width: 1280, height: 520 } });
+  const host = await hostContext.newPage();
+  const guest = await guestContext.newPage();
+  try {
+    await host.goto('/');
+    await fillAccess(host, '滚动测试房主');
+    await host.getByRole('button', { name: '开始会话' }).click();
+    await expect(host.locator('.topic-card').first()).toBeVisible();
+
+    await guest.goto(host.url());
+    await fillAccess(guest, '滚动测试访客');
+    await guest.getByRole('button', { name: '加入会话', exact: true }).last().click();
+    await expect(host.locator('.sidebar-members')).toContainText('成员 2/8');
+
+    await topicCard(host, '餐厅里的海龟汤').getByRole('button', { name: '开始', exact: true }).click();
+    await expect(host.locator('.claude-composer')).toBeVisible();
+    await expect(guest.locator('.claude-composer')).toBeVisible();
+
+    const hostScroll = host.locator('.chat-scroll');
+    const jumpBtn = host.getByRole('button', { name: /检查最新消息/ });
+    const guestInput = guest.getByLabel('输入消息');
+
+    // Generate enough messages so the chat stream overflows vertically
+    for (let i = 1; i <= 5; i += 1) {
+      await guestInput.fill(`海龟汤里是不是有特殊食材？第 ${i} 问`);
+      await guestInput.press('Enter');
+      await expect(host.locator('.msg-assistant')).toHaveCount(i);
+    }
+
+    // While at bottom, new messages auto-scroll to the bottom and button stays hidden
+    await expect.poll(async () => hostScroll.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(48);
+    expect(await hostScroll.evaluate((el) => el.scrollHeight > el.clientHeight + 120)).toBe(true);
+    await expect(jumpBtn).toHaveCount(0);
+
+    // Scroll up to read earlier messages: button appears without unread badge
+    await hostScroll.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await expect(jumpBtn).toBeVisible();
+    await expect(jumpBtn.locator('.jump-latest-badge')).toHaveCount(0);
+
+    // Guest asks another question & host replies: host view must NOT auto-scroll and shows unread count
+    await guestInput.fill('服务员之前认识这个男人吗？');
+    await guestInput.press('Enter');
+    await expect(host.locator('.msg-assistant')).toHaveCount(6);
+    await host.waitForTimeout(250);
+
+    expect(await hostScroll.evaluate((el) => el.scrollTop)).toBeLessThanOrEqual(10);
+    await expect(jumpBtn).toBeVisible();
+    await expect(jumpBtn.locator('.jump-latest-badge')).toBeVisible();
+    const unreadNum = Number(await jumpBtn.locator('.jump-latest-badge').innerText());
+    expect(unreadNum).toBeGreaterThanOrEqual(2);
+
+    // Clicking 「检查最新消息」 scrolls back to bottom and hides the button
+    await jumpBtn.click();
+    await expect.poll(async () => hostScroll.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(48);
+    await expect(jumpBtn).toHaveCount(0);
+
+    // Back at bottom: subsequent new messages auto-scroll again
+    await guestInput.fill('他以前吃过海龟汤吗？');
+    await guestInput.press('Enter');
+    await expect(host.locator('.msg-assistant')).toHaveCount(7);
+    await expect.poll(async () => hostScroll.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(48);
+    await expect(jumpBtn).toHaveCount(0);
+  } finally {
+    await hostContext.close();
+    await guestContext.close();
+  }
 });

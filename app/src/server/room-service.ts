@@ -1,11 +1,14 @@
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   EMPTY_DRAFT,
+  HINT_FOCUS_OPTIONS,
+  HINT_LEVEL_META,
   PLAYER_COLORS,
   type ClueCategory,
   type ClueView,
   type ColorId,
   type FinalDraft,
+  type HintFocus,
   type HostMode,
   type PlayerView,
   type ResultRow,
@@ -14,10 +17,21 @@ import {
   type TimelineEvent,
 } from '../shared/contracts.js';
 import { ANSWER_TEXT, adjudicate, type DecisionRecord } from './ai/adjudicator.js';
-import { buildUnderstandRequest } from './ai/context.js';
+import { buildHintRequest, buildUnderstandRequest, pickSmartFallbackHint } from './ai/context.js';
 import { publicStory, STORIES, type StoryDefinition } from './content.js';
-import type { HostAnswer, SemanticEvaluation } from './host.js';
-import { precisionForAttempts, rankRows, rubricItemLabel, scoreFromMatchedIds, scoreSubmission } from './scoring.js';
+import type { GeneratedHint, HostAnswer, SemanticEvaluation } from './host.js';
+import {
+  analyzeRoundProcess,
+  buildFallbackRoundSummary,
+  buildRoundAwards,
+  computeFinalScore,
+  precisionForAttempts,
+  rankRows,
+  rubricItemLabel,
+  scoreFromItemStatuses,
+  scoreFromMatchedIds,
+  scoreSubmission,
+} from './scoring.js';
 import {
   assertDomain,
   DomainError,
@@ -160,7 +174,12 @@ export class RoomService {
     let room = this.liveRooms.get(normalized);
     if (!room) {
       room = this.repository.get(normalized);
-      if (room) this.liveRooms.set(normalized, room);
+      if (room) {
+        if (room.hintRequest?.status === 'generating') {
+          room.hintRequest = null;
+        }
+        this.liveRooms.set(normalized, room);
+      }
     }
     assertDomain(room, 'ROOM_NOT_FOUND', '房间不存在或邀请码已失效');
     return room;
@@ -711,12 +730,6 @@ export class RoomService {
       if (decision) room.decisions[questionId] = decision;
       room.timeline.push({ ...this.base(room), type: 'answer', questionId, number: question.number, answerType: answer.type, text: answer.text });
       room.validAnswerCount = this.recomputeValidAnswerCount(room);
-      const hasCoveredFact = Boolean(decision?.factId || (decision?.coveredFactIds?.length ?? 0) > 0);
-      if (['yes', 'no', 'both'].includes(answer.type) && hasCoveredFact) {
-        this.maybeAutoHint(room);
-      } else if (['unknown', 'irrelevant', 'split', 'premise'].includes(answer.type)) {
-        this.maybeStuckAutoHint(room);
-      }
       this.repository.save(room);
     });
   }
@@ -740,87 +753,207 @@ export class RoomService {
     });
   }
 
-  private maybeAutoHint(room: RoomInternal): void {
-    if (!room.lockedStory) return;
-    const covered = new Set<string>();
-    for (const decision of Object.values(room.decisions)) {
-      if (!['yes', 'no', 'both'].includes(decision.answerType)) continue;
-      if (decision.factId) covered.add(decision.factId);
-      for (const id of decision.coveredFactIds ?? []) covered.add(id);
-    }
-    let highest = -1;
-    for (let index = 0; index < room.lockedStory.milestones.length; index += 1) {
-      const milestone = room.lockedStory.milestones[index];
-      if (!milestone?.requiredFactIds.every((id) => covered.has(id))) break;
-      highest = index;
-    }
-    if (highest < 0) return;
-    const milestone = room.lockedStory.milestones[highest];
-    if (!milestone) return;
-    const state = room.guideStates[milestone.milestoneId];
-    if (!state || state.autoPushed || room.validAnswerCount - state.lastAutoAnswerCount < 3) return;
-    state.autoPushed = true;
-    state.lastAutoAnswerCount = room.validAnswerCount;
-    room.timeline.push({ ...this.base(room), type: 'hint', level: (highest + 1) as 1 | 2 | 3, text: milestone.guide, trigger: 'auto' });
+  private hintRequiredVotes(room: RoomInternal): number {
+    const onlineCount = this.onlinePlayers(room).length;
+    if (onlineCount <= 1) return 1;
+    if (onlineCount <= 3) return 2;
+    return Math.ceil(onlineCount / 2);
   }
 
-  private maybeStuckAutoHint(room: RoomInternal): void {
-    if (!room.lockedStory) return;
-    let nonAdvancingStreak = 0;
-    for (let index = room.timeline.length - 1; index >= 0; index -= 1) {
-      const event = room.timeline[index];
-      if (!event) continue;
-      if (event.type === 'hint' && event.trigger === 'auto') break;
-      if (event.type !== 'answer') continue;
-      const effectiveAnswerType = room.decisions[event.questionId]?.answerType ?? event.answerType;
-      if (['yes', 'no', 'both'].includes(effectiveAnswerType)) break;
-      if (['unknown', 'irrelevant', 'split', 'premise'].includes(effectiveAnswerType)) {
-        nonAdvancingStreak += 1;
-      }
-    }
-    if (nonAdvancingStreak < 3) return;
-    for (let index = 0; index < room.lockedStory.milestones.length; index += 1) {
-      const milestone = room.lockedStory.milestones[index];
-      if (!milestone) continue;
-      const state = room.guideStates[milestone.milestoneId];
-      if (!state || state.autoPushed) continue;
-      state.autoPushed = true;
-      state.lastAutoAnswerCount = room.validAnswerCount;
-      room.timeline.push({ ...this.base(room), type: 'hint', level: (index + 1) as 1 | 2 | 3, text: milestone.guide, trigger: 'auto' });
-      return;
-    }
+  private normalizeHintRequest(request: NonNullable<RoomInternal['hintRequest']>) {
+    const confirmed = Array.from(new Set([request.requesterId, ...request.confirmedIds]));
+    const rejected = Array.from(new Set((request.rejectedIds ?? []).filter((id) => !confirmed.includes(id))));
+    const focus: HintFocus = request.focus ?? 'auto';
+    const status = request.status ?? 'voting';
+    return {
+      ...request,
+      confirmedIds: confirmed,
+      rejectedIds: rejected,
+      focus,
+      status,
+    };
   }
 
-  requestHint(playerId: string, commandId?: string): Promise<void> {
-    return this.mutate(playerId, commandId, (room) => {
-      assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不能请求提示');
-      assertDomain(!room.hintRequest, 'HINT_REQUEST_EXISTS', '已有一条待确认提示请求');
-      const used = room.timeline.filter((event) => event.type === 'hint' && event.trigger === 'manual').length;
-      assertDomain(used < 3, 'HINTS_EXHAUSTED', '三级手动提示都已使用');
-      room.hintRequest = { level: (used + 1) as 1 | 2 | 3, requesterId: playerId, confirmedIds: [] };
-      this.system(room, `已发起 L${used + 1} 提示请求，需要另一位成员确认。`);
+  private appendHintEvent(room: RoomInternal, level: 1 | 2 | 3, focus: HintFocus, generated: GeneratedHint): void {
+    room.timeline.push({
+      ...this.base(room),
+      type: 'hint',
+      level,
+      text: generated.text,
+      trigger: 'manual',
+      focus,
+      ...(generated.focusLabel ? { focusLabel: generated.focusLabel } : {}),
+      ...(generated.refQuestionId ? { refQuestionId: generated.refQuestionId } : {}),
+      ...(typeof generated.refQuestionNumber === 'number' ? { refQuestionNumber: generated.refQuestionNumber } : {}),
+      source: generated.source,
     });
   }
 
-  confirmHint(playerId: string, commandId?: string): Promise<void> {
-    return this.mutate(playerId, commandId, (room) => {
+  requestHint(
+    playerId: string,
+    commandId?: string,
+    options?: { focus?: HintFocus; deferDelivery?: boolean },
+  ): Promise<{ code: string; approved: boolean; level: 1 | 2 | 3; focus: HintFocus; roundId: string | null }> {
+    return this.mutate(playerId, commandId, (room, player) => {
+      assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不能请求提示');
+      assertDomain(player.online, 'PLAYER_OFFLINE', '离线玩家不能发起提示');
+      assertDomain(!room.hintRequest, 'HINT_REQUEST_EXISTS', '已有一条待确认提示请求');
+      const used = room.timeline.filter((event) => event.type === 'hint').length;
+      assertDomain(used < 3, 'HINTS_EXHAUSTED', '三级提示都已使用');
+      const level = (used + 1) as 1 | 2 | 3;
+      const focus: HintFocus = options?.focus ?? 'auto';
+      const requiredVotes = this.hintRequiredVotes(room);
+      const levelMeta = HINT_LEVEL_META[level];
+      const focusLabel = focus !== 'auto'
+        ? HINT_FOCUS_OPTIONS.find((item) => item.id === focus)?.label
+        : undefined;
+
+      if (requiredVotes <= 1) {
+        if (options?.deferDelivery) {
+          room.hintRequest = {
+            level,
+            requesterId: playerId,
+            confirmedIds: [playerId],
+            rejectedIds: [],
+            focus,
+            status: 'generating',
+          };
+          this.touch(room);
+        } else {
+          const fallback = pickSmartFallbackHint(room, level, focus);
+          this.appendHintEvent(room, level, focus, fallback);
+          room.hintRequest = null;
+        }
+        return { code: room.code, approved: true, level, focus, roundId: room.roundId ?? null };
+      }
+
+      room.hintRequest = {
+        level,
+        requesterId: playerId,
+        confirmedIds: [playerId],
+        rejectedIds: [],
+        focus,
+        status: 'voting',
+      };
+      this.system(
+        room,
+        `已发起 L${level} · ${levelMeta.name}${focusLabel ? `（${focusLabel}）` : ''} 提示投票（需 ${requiredVotes} 人同意，每用 1 次提示全员精准分 -5）。`,
+      );
+      return { code: room.code, approved: false, level, focus, roundId: room.roundId ?? null };
+    });
+  }
+
+  confirmHint(
+    playerId: string,
+    commandId?: string,
+    options?: { deferDelivery?: boolean },
+  ): Promise<{ code: string; approved: boolean; level: 1 | 2 | 3; focus: HintFocus; roundId: string | null }> {
+    return this.mutate(playerId, commandId, (room, player) => {
       assertDomain(room.phase === 'game' && room.lockedStory && room.hintRequest, 'NO_HINT_REQUEST', '当前没有待确认提示请求');
-      const request = room.hintRequest;
+      assertDomain(player.online, 'PLAYER_OFFLINE', '离线玩家不能确认提示');
+      const request = this.normalizeHintRequest(room.hintRequest);
+      assertDomain(request.status !== 'generating', 'HINT_GENERATING', '主理人正在生成提示，请稍候');
       assertDomain(request.requesterId !== playerId, 'OTHER_PLAYER_REQUIRED', '需要另一位在线玩家确认');
-      assertDomain(this.onlinePlayers(room).some((player) => player.id === playerId), 'PLAYER_OFFLINE', '离线玩家不能确认提示');
-      if (!request.confirmedIds.includes(playerId)) request.confirmedIds.push(playerId);
-      const text = room.lockedStory.manualHints[request.level - 1] as string;
-      room.timeline.push({ ...this.base(room), type: 'hint', level: request.level, text, trigger: 'manual' });
-      room.hintRequest = null;
+      assertDomain(!request.confirmedIds.includes(playerId), 'ALREADY_CONFIRMED', '你已同意本次提示请求');
+
+      const confirmedIds = [...request.confirmedIds, playerId];
+      const rejectedIds = request.rejectedIds.filter((id) => id !== playerId);
+      const onlineIds = new Set(this.onlinePlayers(room).map((member) => member.id));
+      const onlineConfirmed = confirmedIds.filter((id) => onlineIds.has(id)).length;
+      const requiredVotes = this.hintRequiredVotes(room);
+
+      if (onlineConfirmed >= requiredVotes) {
+        if (options?.deferDelivery) {
+          room.hintRequest = {
+            ...request,
+            confirmedIds,
+            rejectedIds,
+            status: 'generating',
+          };
+          this.touch(room);
+        } else {
+          const fallback = pickSmartFallbackHint(room, request.level, request.focus);
+          this.appendHintEvent(room, request.level, request.focus, fallback);
+          room.hintRequest = null;
+        }
+        return { code: room.code, approved: true, level: request.level, focus: request.focus, roundId: room.roundId ?? null };
+      }
+
+      room.hintRequest = {
+        ...request,
+        confirmedIds,
+        rejectedIds,
+        status: 'voting',
+      };
+      this.touch(room);
+      return { code: room.code, approved: false, level: request.level, focus: request.focus, roundId: room.roundId ?? null };
+    });
+  }
+
+  rejectHint(playerId: string, commandId?: string): Promise<void> {
+    return this.mutate(playerId, commandId, (room, player) => {
+      assertDomain(room.phase === 'game' && room.lockedStory && room.hintRequest, 'NO_HINT_REQUEST', '当前没有待确认提示请求');
+      assertDomain(player.online, 'PLAYER_OFFLINE', '离线玩家不能表态');
+      const request = this.normalizeHintRequest(room.hintRequest);
+      assertDomain(request.status !== 'generating', 'HINT_GENERATING', '主理人正在生成提示，请稍候');
+      assertDomain(request.requesterId !== playerId, 'REQUESTER_USE_CANCEL', '发起人可直接取消提示请求');
+      assertDomain(!request.rejectedIds.includes(playerId), 'ALREADY_REJECTED', '你已反对本次提示请求');
+
+      const confirmedIds = request.confirmedIds.filter((id) => id !== playerId);
+      const rejectedIds = [...request.rejectedIds, playerId];
+      const onlineIds = new Set(this.onlinePlayers(room).map((member) => member.id));
+      const onlineCount = onlineIds.size;
+      const onlineRejected = rejectedIds.filter((id) => onlineIds.has(id)).length;
+      const requiredVotes = this.hintRequiredVotes(room);
+
+      if (onlineCount - onlineRejected < requiredVotes) {
+        room.hintRequest = null;
+        this.system(room, `L${request.level} 提示未获过半同意，已取消。`);
+        return;
+      }
+
+      room.hintRequest = {
+        ...request,
+        confirmedIds,
+        rejectedIds,
+        status: 'voting',
+      };
+      this.touch(room);
     });
   }
 
   cancelHint(playerId: string, commandId?: string): Promise<void> {
     return this.mutate(playerId, commandId, (room, player) => {
       assertDomain(room.hintRequest, 'NO_HINT_REQUEST', '当前没有待确认提示请求');
-      assertDomain(room.hintRequest.requesterId === playerId || player.isHost, 'NOT_ALLOWED', '只有发起人或房主可以取消');
+      const request = this.normalizeHintRequest(room.hintRequest);
+      assertDomain(request.status !== 'generating', 'HINT_GENERATING', '主理人正在生成提示，请稍候');
+      assertDomain(request.requesterId === playerId || player.isHost, 'NOT_ALLOWED', '只有发起人或房主可以取消');
       room.hintRequest = null;
       this.touch(room);
+    });
+  }
+
+  hintWork(code: string, expectedRoundId?: string | null) {
+    const room = this.requireRoom(code);
+    assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不在对局阶段');
+    if (expectedRoundId !== undefined && (room.roundId ?? null) !== expectedRoundId) {
+      throw new DomainError('ROUND_CHANGED', '当前轮次已变更');
+    }
+    assertDomain(room.hintRequest && room.hintRequest.status === 'generating', 'NO_HINT_REQUEST', '当前没有待生成的提示');
+    return buildHintRequest(room, room.hintRequest.level, room.hintRequest.focus ?? 'auto');
+  }
+
+  completeHint(code: string, generated: GeneratedHint | null, expectedRoundId?: string | null): Promise<void> {
+    const room = this.requireRoom(code);
+    return this.enqueue(code, () => {
+      if (room.phase !== 'game' || !room.lockedStory) return;
+      if (expectedRoundId !== undefined && (room.roundId ?? null) !== expectedRoundId) return;
+      if (!room.hintRequest || room.hintRequest.status !== 'generating') return;
+      const request = this.normalizeHintRequest(room.hintRequest);
+      const finalHint = generated ?? pickSmartFallbackHint(room, request.level, request.focus);
+      this.appendHintEvent(room, request.level, request.focus, finalHint);
+      room.hintRequest = null;
+      this.repository.save(room);
     });
   }
 
@@ -867,7 +1000,6 @@ export class RoomService {
           ...this.base(room), type: 'correction', questionId, status: 'confirmed',
           text: '复核完成，原回答不变。',
         });
-        if (isAdvancing) this.maybeAutoHint(room);
       } else {
         room.timeline.push({
           ...this.base(room), type: 'correction', questionId, status: 'corrected',
@@ -880,10 +1012,8 @@ export class RoomService {
             if (clue.kind !== 'fact' || clue.sourceQuestionId !== questionId) continue;
             clue.title = this.syncFactClueTitle(clue.title, answer.number, reviewResult.answer.text, true);
           }
-          this.maybeAutoHint(room);
         } else {
           room.clues = room.clues.filter((clue) => !(clue.kind === 'fact' && clue.sourceQuestionId === questionId));
-          this.maybeStuckAutoHint(room);
         }
       }
       this.repository.save(room);
@@ -990,6 +1120,8 @@ export class RoomService {
       submission.draft = draft;
       submission.status = 'locked';
       submission.submitCount = (submission.submitCount ?? 0) + 1;
+      submission.hintsUsedAtSubmit = room.timeline.filter((event) => event.type === 'hint').length;
+      submission.questionsAtSubmit = room.timeline.filter((event) => event.type === 'answer').length;
       const nickname = this.requirePlayer(room, playerId).nickname;
       this.system(
         room,
@@ -1075,37 +1207,86 @@ export class RoomService {
       }
       const story = room.lockedStory as StoryDefinition;
       const allowedRubricIds = new Set(story.rubric.map((item) => item.id));
+      const hintCount = room.timeline.filter((event) => event.type === 'hint').length;
+      const { contributions, keyMoments, totalQuestions } = analyzeRoundProcess(room);
+
+      const lockedPlayers = room.players.filter((player) => room.submissions[player.id]?.status === 'locked');
+      const maxQuestionsAtSubmit = lockedPlayers.reduce(
+        (max, player) => Math.max(max, room.submissions[player.id]?.questionsAtSubmit ?? 0),
+        0,
+      );
+
       const rows: ResultRow[] = room.players.slice().sort((a, b) => a.seat - b.seat).map((player) => {
         const submission = room.submissions[player.id];
         assertDomain(submission, 'SUBMISSION_NOT_FOUND', '提交状态不完整');
+        const contribution = contributions[player.id];
         if (submission.status === 'locked') {
           const semantic = semanticEvaluations?.[player.id];
-          const hasValidSemantic = Boolean(semantic && Array.isArray(semantic.matchedIds));
-          const base = hasValidSemantic
-            ? scoreFromMatchedIds(
+          const hasItemStatuses = Boolean(semantic?.itemStatuses && Object.keys(semantic.itemStatuses).length > 0);
+          const hasValidSemantic = Boolean(semantic && (hasItemStatuses || Array.isArray(semantic.matchedIds)));
+          const base = hasItemStatuses
+            ? scoreFromItemStatuses(
               story,
-              semantic!.matchedIds.filter((id) => allowedRubricIds.has(id)),
+              Object.fromEntries(
+                Object.entries(semantic!.itemStatuses!).filter(([id]) => allowedRubricIds.has(id)),
+              ),
             )
-            : scoreSubmission(story, submission.draft);
+            : hasValidSemantic
+              ? scoreFromMatchedIds(
+                story,
+                semantic!.matchedIds.filter((id) => allowedRubricIds.has(id)),
+              )
+              : scoreSubmission(story, submission.draft);
           const feedback = typeof semantic?.feedback === 'string' && semantic.feedback.trim()
             ? semantic.feedback.trim().slice(0, 80)
             : undefined;
+          const contradictionPenalty = semantic?.contradictionPenalty && semantic.contradictionPenalty > 0
+            ? semantic.contradictionPenalty
+            : 0;
+          const contradictionNote = contradictionPenalty > 0 && semantic?.contradictionNote?.trim()
+            ? semantic.contradictionNote.trim().slice(0, 60)
+            : undefined;
           const contentScore = base.score;
           const submitCount = Math.max(1, submission.submitCount ?? 1);
-          const precisionScore = precisionForAttempts(submitCount);
-          const finalScore = contentScore > 0 ? Math.round(contentScore * (precisionScore / 100)) : 0;
+          const hintsUsedAtSubmit = typeof submission.hintsUsedAtSubmit === 'number'
+            ? submission.hintsUsedAtSubmit
+            : hintCount;
+          const questionsAtSubmit = submission.questionsAtSubmit;
+          const precisionScore = precisionForAttempts(submitCount, hintsUsedAtSubmit);
+          const earlyBonus = (
+            lockedPlayers.length >= 2
+            && submitCount === 1
+            && contradictionPenalty === 0
+            && base.reverse >= 0.5
+            && typeof questionsAtSubmit === 'number'
+            && maxQuestionsAtSubmit - questionsAtSubmit >= 3
+          )
+            ? 4
+            : 0;
+          const finalScore = computeFinalScore({
+            contentScore,
+            contradictionPenalty,
+            precisionScore,
+            earlyBonus,
+          });
           return {
             playerId: player.id,
             status: submission.status,
             draft: { ...submission.draft },
             score: finalScore,
             contentScore,
+            ...(contradictionPenalty > 0 ? { contradictionPenalty } : {}),
+            ...(contradictionNote ? { contradictionNote } : {}),
+            ...(earlyBonus > 0 ? { earlyBonus } : {}),
             precisionScore,
             submitCount,
+            hintsUsedAtSubmit,
+            ...(typeof questionsAtSubmit === 'number' ? { questionsAtSubmit } : {}),
             coreCausal: base.coreCausal,
             reverse: base.reverse,
-            eligible: contentScore > 0,
+            eligible: finalScore > 0,
             ...(feedback ? { feedback } : {}),
+            ...(contribution ? { contribution } : {}),
             items: base.items.map((item) => ({
               id: item.id,
               kind: item.kind,
@@ -1113,6 +1294,8 @@ export class RoomService {
               reverse: item.reverse,
               weight: item.weight,
               matched: item.matched,
+              matchStatus: item.matchStatus,
+              earnedWeight: item.earnedWeight,
               label: item.label,
             })),
           };
@@ -1128,6 +1311,7 @@ export class RoomService {
           coreCausal: 0,
           reverse: 0,
           eligible: false,
+          ...(contribution ? { contribution } : {}),
           items: story.rubric.map((item) => ({
             id: item.id,
             kind: item.kind,
@@ -1135,6 +1319,8 @@ export class RoomService {
             reverse: item.reverse,
             weight: item.weight,
             matched: false,
+            matchStatus: 'miss' as const,
+            earnedWeight: 0,
             label: rubricItemLabel(story, item),
           })),
         };
@@ -1144,11 +1330,44 @@ export class RoomService {
       const best = ranked[0];
       const winnerIds = best
         ? ranked
-          .filter((row) => row.score === best.score && row.coreCausal === best.coreCausal && row.reverse === best.reverse && (row.submitCount ?? 1) === (best.submitCount ?? 1))
+          .filter((row) => (
+            row.score === best.score
+            && row.coreCausal === best.coreCausal
+            && row.reverse === best.reverse
+            && (row.submitCount ?? 1) === (best.submitCount ?? 1)
+            && (row.questionsAtSubmit ?? Number.MAX_SAFE_INTEGER) === (best.questionsAtSubmit ?? Number.MAX_SAFE_INTEGER)
+          ))
           .map((row) => row.playerId)
         : [];
       for (const winnerId of winnerIds) room.roomScores[winnerId] = (room.roomScores[winnerId] ?? 0) + 1;
-      room.result = { stage: 'scores', intro: story.intro, answer: story.answer, path: story.path, rows: sortedRows, winnerIds, rubricVersion: story.rubricVersion };
+      const publicPlayers = room.players.map(playerView);
+      const awards = buildRoundAwards({
+        rows: sortedRows,
+        winnerIds,
+        contributions,
+        players: publicPlayers,
+      });
+      const roundSummary = buildFallbackRoundSummary({
+        rows: sortedRows,
+        winnerIds,
+        totalQuestions,
+        hintCount,
+        players: publicPlayers,
+      });
+      room.result = {
+        stage: 'scores',
+        intro: story.intro,
+        answer: story.answer,
+        path: story.path,
+        rows: sortedRows,
+        winnerIds,
+        rubricVersion: story.rubricVersion,
+        hintCount,
+        totalQuestions,
+        roundSummary,
+        awards,
+        keyMoments,
+      };
       room.phase = 'result';
       this.touch(room);
     });
@@ -1238,9 +1457,18 @@ export class RoomService {
     };
     const result = room.result ? {
       stage: room.result.stage, intro: room.result.intro, rubricVersion: room.result.rubricVersion,
+      ...(typeof room.result.hintCount === 'number' ? { hintCount: room.result.hintCount } : {}),
+      ...(typeof room.result.totalQuestions === 'number' ? { totalQuestions: room.result.totalQuestions } : {}),
+      ...(room.result.roundSummary ? { roundSummary: room.result.roundSummary } : {}),
       ...(room.result.stage !== 'intro' ? { answer: room.result.answer, path: room.result.path } : {}),
-      ...(room.result.stage === 'scores' ? { rows: room.result.rows, winnerIds: room.result.winnerIds } : {}),
+      ...(room.result.stage === 'scores' ? {
+        rows: room.result.rows,
+        winnerIds: room.result.winnerIds,
+        ...(room.result.awards ? { awards: room.result.awards } : {}),
+        ...(room.result.keyMoments ? { keyMoments: room.result.keyMoments } : {}),
+      } : {}),
     } : null;
+    const normalizedHintRequest = room.hintRequest ? this.normalizeHintRequest(room.hintRequest) : null;
     return {
       code: room.code, phase: room.phase, lobbyStage: room.lobbyStage, meId: player.id,
       players: room.players.map(playerView), stories: STORIES.map(publicStory),
@@ -1249,7 +1477,15 @@ export class RoomService {
       roundId: room.roundId ?? null,
       timeline: room.timeline.map((event) => ({ ...event })), clues: room.clues.map((clue) => ({ ...clue })),
       submissions, mySubmission, result, roomScores: { ...room.roomScores }, playedStoryIds: [...room.playedStoryIds], hostMode: this.hostMode,
-      hintRequest: room.hintRequest ? { ...room.hintRequest, confirmedIds: [...room.hintRequest.confirmedIds] } : null,
+      hintRequest: normalizedHintRequest ? {
+        level: normalizedHintRequest.level,
+        requesterId: normalizedHintRequest.requesterId,
+        confirmedIds: [...normalizedHintRequest.confirmedIds],
+        rejectedIds: [...normalizedHintRequest.rejectedIds],
+        requiredVotes: this.hintRequiredVotes(room),
+        focus: normalizedHintRequest.focus,
+        status: normalizedHintRequest.status,
+      } : null,
       seq: room.seq,
     };
   }
