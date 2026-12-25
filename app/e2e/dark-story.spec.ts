@@ -69,9 +69,11 @@ test('可选投票流程与《外婆的苹果》双人对局及满分结算', as
     await expect(host.locator('.truth-card')).toContainText('外婆自然死亡');
     const scoreDetails = host.locator('.result-details-stack details').nth(1);
     await scoreDetails.locator('summary').click();
-    await expect(scoreDetails).toContainText('悬疑房主');
-    await expect(scoreDetails).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
-    await expect(scoreDetails).toContainText('100 分');
+    const scoreCards = scoreDetails.locator('.score-row-card');
+    await expect(scoreCards.nth(0)).toContainText('#1');
+    await expect(scoreCards.nth(0)).toContainText('悬疑房主');
+    await expect(scoreCards.nth(0)).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
+    await expect(scoreCards.nth(0)).toContainText('100 分');
   } finally {
     await hostContext.close();
     await guestContext.close();

@@ -32,7 +32,7 @@ test('SQLite 重启恢复房间、私人草案、命令去重和裁决，并完�
   const asked = await service.askQuestion(host.id, 'q1', '多年前有海难吗？');
   await service.completeQuestion(room.code, asked.questionId, decision(asked.questionId));
   await service.saveDraft(guest.id, 'draft-1', { event: '重启后仅本人可见的草案', people: '', motive: '', twist: '' });
-  assert.equal(repository.db.pragma('user_version', { simple: true }), 1);
+  assert.equal(repository.db.pragma('user_version', { simple: true }), 2);
   const rawTokens = repository.db.prepare('SELECT token_hash FROM players').all() as { token_hash: string }[];
   assert.equal(rawTokens.some((row) => row.token_hash === hostToken || row.token_hash === guestToken), false);
   repository.close();
@@ -79,7 +79,7 @@ test('过期房间清理会同时移除身份映射', async (t) => {
   repository.close();
 });
 
-test('SQLite 兼容持久化 submitCount 且保持 user_version 为 1 并兼容旧记录', async (t) => {
+test('SQLite 兼容持久化 submitCount、使用 user_version 2 并兼容旧记录', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'soup-submit-count-'));
   const path = join(directory, 'room.sqlite');
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -95,7 +95,7 @@ test('SQLite 兼容持久化 submitCount 且保持 user_version 为 1 并兼容�
   // Simulate a legacy locked record written without submitCount inside draft_json
   repository.db.prepare('UPDATE submissions SET status = ?, draft_json = ? WHERE room_code = ? AND player_id = ?')
     .run('locked', JSON.stringify({ event: '旧版提交', people: '', motive: '', twist: '' }), room.code, guest.id);
-  assert.equal(repository.db.pragma('user_version', { simple: true }), 1);
+  assert.equal(repository.db.pragma('user_version', { simple: true }), 2);
   repository.close();
 
   repository = new SQLiteRoomRepository(path);
@@ -105,7 +105,7 @@ test('SQLite 兼容持久化 submitCount 且保持 user_version 为 1 并兼容�
   assert.equal('submitCount' in restored.submissions[host.id]!.draft, false);
   assert.equal(restored.submissions[guest.id]?.submitCount, 1);
   assert.equal('submitCount' in restored.submissions[guest.id]!.draft, false);
-  assert.equal(repository.db.pragma('user_version', { simple: true }), 1);
+  assert.equal(repository.db.pragma('user_version', { simple: true }), 2);
 
   await service.resume(room.code, hostToken, 'h2');
   const snap = service.snapshot(restored, host.id);
@@ -120,6 +120,7 @@ test('SQLite 兼容持久化 submitCount 且保持 user_version 为 1 并兼容�
   await service.reveal(host.id, 'rev-round');
   await service.again(host.id, 'again-round');
   assert.equal(service.snapshot(service.getRoom(room.code)!, host.id).roundId, null);
+  assert.deepEqual(service.getRoom(room.code)?.playedStoryIds, [story.storyId]);
   await service.join(room.code, '在线队友', 'g2-online');
   await service.startGame(host.id, 'start-same-story', story.storyId);
   const secondRoundId = service.snapshot(service.getRoom(room.code)!, host.id).roundId;
@@ -130,6 +131,28 @@ test('SQLite 兼容持久化 submitCount 且保持 user_version 为 1 并兼容�
   repository = new SQLiteRoomRepository(path);
   const reloadedRound = repository.get(room.code)!;
   assert.equal(reloadedRound.roundId, secondRoundId);
+  assert.deepEqual(reloadedRound.playedStoryIds, [story.storyId]);
   assert.equal('__roundId' in (reloadedRound.lockedStory ?? {}), false);
+  repository.close();
+});
+
+test('SQLite 从 user_version 1 升级并保留既有房间数据', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'soup-migration-'));
+  const path = join(directory, 'room.sqlite');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  let repository = new SQLiteRoomRepository(path);
+  const service = new RoomService(repository, () => 0);
+  const { room } = await service.create('旧版房主', 'legacy-host');
+  await service.join(room.code, '旧版访客', 'legacy-guest');
+  repository.db.exec('ALTER TABLE rooms DROP COLUMN played_story_ids_json');
+  repository.db.pragma('user_version = 1');
+  repository.close();
+
+  repository = new SQLiteRoomRepository(path);
+  assert.equal(repository.db.pragma('user_version', { simple: true }), 2);
+  const migrated = repository.get(room.code)!;
+  assert.equal(migrated.players.length, 2);
+  assert.deepEqual(migrated.playedStoryIds, []);
   repository.close();
 });

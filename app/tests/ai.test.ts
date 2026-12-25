@@ -3,12 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { adjudicate, AdjudicationConflict } from '../src/server/ai/adjudicator';
+import { adjudicate, AdjudicationConflict, type DecisionRecord } from '../src/server/ai/adjudicator';
 import { buildUnderstandRequest } from '../src/server/ai/context';
 import { STORIES } from '../src/server/content';
 import { createHostFromEnv, HostError, HostScheduler, OpenAICompatibleHost, readSecretEnv, type HostAdapter, type QuestionUnderstanding } from '../src/server/host';
 import { MemoryRoomRepository } from '../src/server/repository';
 import { RoomService } from '../src/server/room-service';
+import { rubricItemLabel } from '../src/server/scoring';
 
 const story = STORIES[0]!;
 function understanding(patch: Partial<QuestionUnderstanding> = {}): QuestionUnderstanding {
@@ -249,4 +250,275 @@ test('OpenAICompatibleHost 对瞬时 ECONNRESET/503 自动重试成功，不重�
   assert.equal(attempts, 2);
   assert.deepEqual(res6.candidateFactIds, ['ST-SEA.f01']);
   bodyMock.mock.restore();
+});
+
+test('directAnswer 模式下多事实单问题直接回答不强制 split，并保留 coveredFactIds 与复核语义', () => {
+  const multiFactYes = adjudicate(
+    story,
+    'qd1',
+    understanding({
+      directAnswer: 'yes',
+      candidateFactIds: ['ST-SEA.f01', 'ST-SEA.f03'],
+      compound: false,
+      subQuestions: ['海难中是同伴喂了他吗？'],
+    }),
+    [],
+  );
+  assert.equal(multiFactYes.answer.type, 'yes');
+  assert.equal(multiFactYes.answer.text, '是。');
+  assert.deepEqual(multiFactYes.decision.coveredFactIds, ['ST-SEA.f01', 'ST-SEA.f03']);
+  assert.equal(multiFactYes.decision.factId, null);
+
+  const noFactNo = adjudicate(
+    story,
+    'qd2',
+    understanding({ directAnswer: 'no', candidateFactIds: [] }),
+    [multiFactYes.decision],
+  );
+  assert.equal(noFactNo.answer.type, 'no');
+  assert.deepEqual(noFactNo.decision.coveredFactIds, []);
+
+  assert.equal(adjudicate(story, 'qd3', understanding({ directAnswer: 'irrelevant', candidateFactIds: [] }), []).answer.type, 'irrelevant');
+  assert.equal(adjudicate(story, 'qd4', understanding({ directAnswer: 'both', candidateFactIds: ['ST-SEA.f01'] }), []).answer.type, 'both');
+  assert.equal(adjudicate(story, 'qd5', understanding({ directAnswer: 'split', candidateFactIds: ['ST-SEA.f01'] }), []).answer.type, 'split');
+  assert.equal(adjudicate(story, 'qd6', understanding({ directAnswer: 'premise', candidateFactIds: ['ST-SEA.f01'] }), []).answer.type, 'premise');
+  assert.deepEqual(adjudicate(story, 'qd7', understanding({ directAnswer: 'split', candidateFactIds: ['ST-SEA.f01'] }), []).decision.coveredFactIds, []);
+
+  assert.throws(
+    () => adjudicate(story, 'qd-bad', understanding({ directAnswer: 'yes', candidateFactIds: ['ST-SEA.f01', 'fake-fact'] }), []),
+    AdjudicationConflict,
+  );
+
+  // 非 directAnswer 的历史相反记录在非复核模式下触发冲突，复核模式下允许重新裁决
+  const deterministicOpposite: DecisionRecord = adjudicate(
+    story,
+    'det-opp',
+    understanding({ candidateFactIds: ['ST-SEA.f01'], polarity: 'negative' }),
+    [],
+  ).decision;
+  deterministicOpposite.normalizedAnswerType = 'no';
+  assert.throws(
+    () => adjudicate(story, 'qd-conflict', understanding({ directAnswer: 'yes', candidateFactIds: ['ST-SEA.f01'] }), [deterministicOpposite]),
+    AdjudicationConflict,
+  );
+  const reviewed = adjudicate(
+    story,
+    'qd-conflict',
+    understanding({ directAnswer: 'yes', candidateFactIds: ['ST-SEA.f01'] }),
+    [deterministicOpposite],
+    { reviewMode: true },
+  );
+  assert.equal(reviewed.answer.type, 'yes');
+});
+
+test('buildUnderstandRequest 传入 truth、排除自身并感知修正后的公开历史；OpenAICompatibleHost 透传 storyTruth 与 reviewMode', async (t) => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h');
+  await service.join(room.code, '访客', 'g');
+  await service.startGame(host.id, 'sg-truth', story.storyId);
+  const q1 = await service.askQuestion(host.id, 'q1', '他们吃的是骨灰吗？');
+  const q1Decision = adjudicate(story, q1.questionId, understanding({ directAnswer: 'split', candidateFactIds: ['ST-SEA.f01'] }), []);
+  await service.completeQuestion(room.code, q1.questionId, q1Decision);
+  await service.beginChallenge(host.id, 'ch-1', q1.questionId);
+  const q1Corrected = adjudicate(story, q1.questionId, understanding({ directAnswer: 'no', candidateFactIds: [] }), [], { reviewMode: true });
+  await service.completeChallenge(room.code, q1.questionId, q1Corrected);
+  const q2 = await service.askQuestion(host.id, 'q2', '过去发生海难了吗？');
+
+  const reviewDto = buildUnderstandRequest(room, q1.questionId);
+  assert.equal(reviewDto.truth, story.answer);
+  assert.equal(reviewDto.history.some((item) => item.questionId === q1.questionId), false);
+  assert.equal(reviewDto.factOptions.some((fact) => 'answer' in fact), false);
+
+  const followUpDto = buildUnderstandRequest(room, q2.questionId);
+  assert.deepEqual(followUpDto.history, [{ questionId: q1.questionId, question: '他们吃的是骨灰吗？', answer: '不是。' }]);
+
+  const adapter = new OpenAICompatibleHost({ apiKey: 'test-only', baseURL: 'http://model.test/v1', model: 'test-model', maxTokens: 200 });
+  let capturedUser: Record<string, unknown> = {};
+  const mock = t.mock.method(globalThis, 'fetch', async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+    capturedUser = JSON.parse(body.messages.find((message) => message.role === 'user')!.content) as Record<string, unknown>;
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify(understanding({ directAnswer: 'yes' })) } }],
+    }), { status: 200 });
+  });
+  const parsed = await adapter.understand({ ...reviewDto, reviewMode: true });
+  mock.mock.restore();
+  assert.equal(parsed.directAnswer, 'yes');
+  assert.equal(capturedUser.storyTruth, story.answer);
+  assert.equal(capturedUser.reviewMode, true);
+  assert.equal(JSON.stringify(capturedUser).includes('internalRubric'), false);
+  for (const option of capturedUser.factOptions as Record<string, unknown>[]) {
+    assert.deepEqual(Object.keys(option).sort(), ['factId', 'statement', 'type']);
+  }
+});
+
+test('OpenAICompatibleHost.evaluateSubmissions 正常解析并过滤非法 matchedId 与未知玩家', async (t) => {
+  const adapter = new OpenAICompatibleHost({ apiKey: 'test-only', baseURL: 'http://model.test/v1', model: 'test-model', maxTokens: 200 });
+  const evalRequest = {
+    story: { storyId: story.storyId, title: story.title, noodle: story.noodle, answer: story.answer },
+    rubric: story.rubric.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      core: item.core,
+      reverse: item.reverse,
+      weight: item.weight,
+      keys: [...item.keys],
+      label: rubricItemLabel(story, item),
+    })),
+    submissions: [
+      { playerId: 'p1', draft: { event: '船只失事，误食朋友躯体，口味不同后自责', people: '男子与伙伴', motive: '自责', twist: '吃的是朋友的肉' } },
+    ],
+  };
+
+  const validMock = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          evaluations: [
+            { playerId: 'p1', matchedIds: ['F1', 'F1', 'BAD_ID', 'C1', 'R1'], feedback: '准确还原了海难、误食与自责。' },
+            { playerId: 'unknown-player', matchedIds: ['F2'], feedback: '应被过滤' },
+          ],
+        }),
+      },
+    }],
+  }), { status: 200 }));
+  const evaluated = await adapter.evaluateSubmissions(evalRequest);
+  validMock.mock.restore();
+  assert.deepEqual(Object.keys(evaluated), ['p1']);
+  assert.deepEqual(evaluated.p1, { matchedIds: ['F1', 'C1', 'R1'], feedback: '准确还原了海难、误食与自责。' });
+
+  const invalidMock = t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    choices: [{ message: { content: JSON.stringify({ wrong: true }) } }],
+  }), { status: 200 }));
+  await assert.rejects(
+    adapter.evaluateSubmissions(evalRequest),
+    (error: unknown) => error instanceof HostError && error.code === 'AI_INVALID_OUTPUT',
+  );
+  invalidMock.mock.restore();
+
+  const demoScheduler = new HostScheduler({ understand: async () => understanding() }, 1, 5, 500);
+  assert.equal(await demoScheduler.evaluateSubmissions(evalRequest), null);
+  assert.equal(demoScheduler.remainingRequests, 5, '未实现语义评分时不应消耗请求预算');
+  demoScheduler.close();
+});
+
+test('directAnswer 同命题矛盾触发冲突，不同问题不误报，两条路径均统一遵循 reviewMode', () => {
+  const first = adjudicate(
+    story,
+    'd-same-1',
+    understanding({
+      directAnswer: 'yes',
+      candidateFactIds: ['ST-SEA.f01'],
+      polarity: 'affirmative',
+      subQuestions: ['他多年前经历过海难吗？'],
+    }),
+    [],
+  );
+  // 同一命题 + 相同 factId + 相反 directAnswer 应抛冲突
+  assert.throws(
+    () => adjudicate(
+      story,
+      'd-same-2',
+      understanding({
+        directAnswer: 'no',
+        candidateFactIds: ['ST-SEA.f01'],
+        polarity: 'affirmative',
+        subQuestions: ['他多年前经历过海难吗？'],
+      }),
+      [first.decision],
+    ),
+    AdjudicationConflict,
+  );
+  // 不同命题仅关联同一事实不应误报冲突
+  const differentQ = adjudicate(
+    story,
+    'd-diff-2',
+    understanding({
+      directAnswer: 'no',
+      candidateFactIds: ['ST-SEA.f01'],
+      polarity: 'affirmative',
+      subQuestions: ['他是坐飞机遇险的吗？'],
+    }),
+    [first.decision],
+  );
+  assert.equal(differentQ.answer.type, 'no');
+
+  // 空 subQuestions 不应误判为同一命题导致假冲突
+  const emptyFirst = adjudicate(
+    story,
+    'd-empty-1',
+    understanding({ directAnswer: 'yes', candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative', subQuestions: [] }),
+    [],
+  );
+  const emptySecond = adjudicate(
+    story,
+    'd-empty-2',
+    understanding({ directAnswer: 'no', candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative', subQuestions: [] }),
+    [emptyFirst.decision],
+  );
+  assert.equal(emptySecond.answer.type, 'no');
+
+  // reviewMode=true 在 directAnswer 与旧确定性路径下均豁免冲突
+  const reviewedDirect = adjudicate(
+    story,
+    'd-same-2',
+    understanding({
+      directAnswer: 'no',
+      candidateFactIds: ['ST-SEA.f01'],
+      polarity: 'affirmative',
+      subQuestions: ['他多年前经历过海难吗？'],
+    }),
+    [first.decision],
+    { reviewMode: true },
+  );
+  assert.equal(reviewedDirect.answer.type, 'no');
+
+  const legacyOpp: DecisionRecord = { ...first.decision, normalizedAnswerType: 'no' };
+  const reviewedLegacy = adjudicate(
+    story,
+    'legacy-rev',
+    understanding({ candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative' }),
+    [legacyOpp],
+    { reviewMode: true },
+  );
+  assert.equal(reviewedLegacy.answer.type, 'yes');
+});
+
+test('HostScheduler 排队等待计入整体截止时间，超时不消耗请求预算', async () => {
+  let releaseFirst!: () => void;
+  let markFirstStarted!: () => void;
+  const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+  const scheduler = new HostScheduler({
+    understand: async () => {
+      markFirstStarted();
+      await new Promise<void>((done) => { releaseFirst = done; });
+      return understanding();
+    },
+    evaluateSubmissions: async () => ({}),
+  }, 1, 5, 60);
+  const evalReq = {
+    story: { storyId: story.storyId, title: story.title, noodle: story.noodle, answer: story.answer },
+    rubric: story.rubric.map((item) => ({ ...item, label: rubricItemLabel(story, item) })),
+    submissions: [{ playerId: 'p1', draft: { event: '海难', people: '', motive: '', twist: '' } }],
+  };
+  const firstPromise = scheduler.understand({
+    questionId: 'hold-1',
+    question: '占位',
+    story: {
+      storyId: story.storyId, title: story.title, noodle: story.noodle,
+      bankVersion: story.bankVersion, schemaVersion: story.schemaVersion,
+      promptVersion: story.promptVersion, modelPolicyVersion: story.modelPolicyVersion,
+    },
+    factOptions: [],
+    history: [],
+  });
+  await firstStarted;
+  await assert.rejects(
+    scheduler.evaluateSubmissions(evalReq),
+    (error: unknown) => error instanceof HostError && error.code === 'AI_TIMEOUT',
+  );
+  assert.equal(scheduler.remainingRequests, 4, '排队超时不应扣减额外请求预算');
+  releaseFirst();
+  await firstPromise.catch(() => undefined);
+  scheduler.close();
 });

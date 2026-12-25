@@ -28,6 +28,7 @@ export function commandId(): string {
 export function emitCommand<T = undefined>(
   event: keyof ClientToServerEvents,
   payload: unknown,
+  timeoutMs = 10_000,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -35,7 +36,7 @@ export function emitCommand<T = undefined>(
       if (settled) return;
       settled = true;
       reject(new Error('请求超时，请检查连接后重试'));
-    }, 10_000);
+    }, timeoutMs);
     socket.emit(event as never, payload as never, ((response: Ack<T>) => {
       if (settled) return;
       settled = true;
@@ -52,7 +53,11 @@ export function emitCommand<T = undefined>(
 }
 
 export function saveSession(session: SessionInfo): void {
-  localStorage.setItem(`soup:session:${session.roomCode}`, JSON.stringify(session));
+  try {
+    localStorage.setItem(`soup:session:${session.roomCode}`, JSON.stringify(session));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function loadSession(code: string): SessionInfo | null {
@@ -65,7 +70,11 @@ export function loadSession(code: string): SessionInfo | null {
 }
 
 export function clearSession(code: string): void {
-  localStorage.removeItem(`soup:session:${code}`);
+  try {
+    localStorage.removeItem(`soup:session:${code}`);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export async function joinRoom(

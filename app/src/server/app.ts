@@ -7,7 +7,8 @@ import { Server, type Socket } from 'socket.io';
 import { z, ZodError, type ZodType } from 'zod';
 import type { Ack, ClientToServerEvents, JoinResult, ServerToClientEvents } from '../shared/contracts.js';
 import { adjudicate, AdjudicationConflict } from './ai/adjudicator.js';
-import { createHostFromEnv, HostError, readSecretEnv } from './host.js';
+import { createHostFromEnv, HostError, readSecretEnv, type SemanticEvaluation } from './host.js';
+import { rubricItemLabel } from './scoring.js';
 import { SQLiteRoomRepository } from './sqlite-repository.js';
 import { asPublicError, RoomService } from './room-service.js';
 import { DomainError } from './types.js';
@@ -51,6 +52,7 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
   const accessCode = readSecretEnv('ACCESS_CODE', 'ACCESS_CODE_FILE');
   const accessHash = accessCode ? createHash('sha256').update(accessCode).digest('hex') : null;
   const inflight = new Set<string>();
+  const inflightReveals = new Map<string, Promise<Record<string, SemanticEvaluation> | undefined>>();
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '32kb' }));
@@ -154,20 +156,28 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
     return { roomCode, playerId, token, snapshot: rooms.snapshot(room, playerId) };
   }
 
-  function scheduleAnswer(code: string, questionId: string): void {
-    const key = `${code}:${questionId}`;
+  const STALE_WORK_CODES = new Set(['ROOM_NOT_FOUND', 'QUESTION_NOT_FOUND', 'GAME_ONLY', 'ROUND_CHANGED', 'STORY_UNAVAILABLE']);
+
+  function scheduleAnswer(code: string, questionId: string, expectedRoundId: string | null): void {
+    const key = `${code}:${expectedRoundId ?? ''}:${questionId}`;
     if (inflight.has(key)) return;
     inflight.add(key);
     const timer = setTimeout(() => {
-      void scheduler.understand(rooms.hostWork(code, questionId))
-        .then((understanding) => {
+      void (async () => {
+        try {
+          const work = rooms.hostWork(code, questionId, expectedRoundId);
+          const understanding = await scheduler.understand(work);
           const room = rooms.getRoom(code);
-          if (!room?.lockedStory) throw new DomainError('STORY_UNAVAILABLE', '当前题目已失效');
-          return adjudicate(room.lockedStory, questionId, understanding, Object.values(room.decisions));
-        })
-        .then((result) => rooms.completeQuestion(code, questionId, result))
-        .then(() => broadcast(code))
-        .catch(async (error: unknown) => {
+          if (!room?.lockedStory || room.phase !== 'game' || (room.roundId ?? null) !== expectedRoundId) {
+            throw new DomainError('ROUND_CHANGED', '当前轮次已变更');
+          }
+          const result = adjudicate(room.lockedStory, questionId, understanding, Object.values(room.decisions));
+          await rooms.completeQuestion(code, questionId, result, expectedRoundId);
+          await broadcast(code);
+        } catch (error: unknown) {
+          if (error instanceof DomainError && STALE_WORK_CODES.has(error.code)) {
+            return;
+          }
           let reason: 'AI_UNAVAILABLE' | 'AI_TIMEOUT' | 'AI_BUDGET_EXCEEDED' | 'AI_INVALID_OUTPUT' | 'ADJUDICATION_CONFLICT' = 'AI_UNAVAILABLE';
           let source: 'host' | 'adjudicator' | 'domain' | 'unexpected' = 'unexpected';
           if (error instanceof HostError) {
@@ -184,10 +194,45 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
             }
           }
           console.warn(JSON.stringify({ level: 'warn', message: 'host question failed', code: reason, source }));
-          await rooms.failQuestion(code, questionId, reason).catch(() => undefined);
+          await rooms.failQuestion(code, questionId, reason, expectedRoundId).catch(() => undefined);
           await broadcast(code);
-        })
-        .finally(() => inflight.delete(key));
+        } finally {
+          inflight.delete(key);
+        }
+      })();
+    }, 60);
+    timer.unref();
+  }
+
+  function scheduleChallenge(code: string, questionId: string, expectedRoundId: string | null): void {
+    const key = `challenge:${code}:${expectedRoundId ?? ''}:${questionId}`;
+    if (inflight.has(key)) return;
+    inflight.add(key);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const work = rooms.hostWork(code, questionId, expectedRoundId);
+          const understanding = await scheduler.understand({ ...work, reviewMode: true });
+          const room = rooms.getRoom(code);
+          if (!room?.lockedStory || room.phase !== 'game' || (room.roundId ?? null) !== expectedRoundId) {
+            throw new DomainError('ROUND_CHANGED', '当前轮次已变更');
+          }
+          const history = Object.values(room.decisions).filter((decision) => decision.questionId !== questionId);
+          const result = adjudicate(room.lockedStory, questionId, understanding, history, { reviewMode: true });
+          await rooms.completeChallenge(code, questionId, result, expectedRoundId);
+          await broadcast(code);
+        } catch (error: unknown) {
+          if (error instanceof DomainError && STALE_WORK_CODES.has(error.code)) {
+            return;
+          }
+          const reason = error instanceof HostError ? error.code : error instanceof AdjudicationConflict ? 'ADJUDICATION_CONFLICT' : 'AI_UNAVAILABLE';
+          console.warn(JSON.stringify({ level: 'warn', message: 'host challenge review failed', code: reason }));
+          await rooms.completeChallenge(code, questionId, null, expectedRoundId).catch(() => undefined);
+          await broadcast(code);
+        } finally {
+          inflight.delete(key);
+        }
+      })();
     }, 60);
     timer.unref();
   }
@@ -296,22 +341,30 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
     });
     register(socket, 'question:ask', base.extend({ text: z.string().max(600) }), async (payload) => {
       allow(socket, 'question', 12);
+      const roomCode = socket.data.roomCode as string;
       const result = await rooms.askQuestion(socket.data.playerId, payload.commandId, payload.text);
-      await broadcast(socket.data.roomCode);
-      if (result.isNew) scheduleAnswer(socket.data.roomCode, result.questionId);
+      await broadcast(roomCode);
+      if (result.isNew) scheduleAnswer(roomCode, result.questionId, result.roundId);
     });
     register(socket, 'question:same', base.extend({ questionId: z.string().uuid() }), async (payload) => {
       await rooms.sameQuestion(socket.data.playerId, payload.commandId, payload.questionId);
       await broadcast(socket.data.roomCode);
     });
     register(socket, 'question:retry', base.extend({ questionId: z.string().uuid() }), async (payload) => {
+      const roomCode = socket.data.roomCode as string;
       const result = await rooms.retryQuestion(socket.data.playerId, payload.commandId, payload.questionId);
-      await broadcast(socket.data.roomCode);
-      if (result.isNew) scheduleAnswer(socket.data.roomCode, result.questionId);
+      await broadcast(roomCode);
+      if (result.isNew) scheduleAnswer(roomCode, result.questionId, result.roundId);
     });
     register(socket, 'answer:challenge', base.extend({ questionId: z.string().uuid() }), async (payload) => {
-      await rooms.challengeAnswer(socket.data.playerId, payload.commandId, payload.questionId);
-      await broadcast(socket.data.roomCode);
+      if (host.mode !== 'openai-compatible') {
+        await rooms.challengeAnswer(socket.data.playerId, payload.commandId, payload.questionId);
+        await broadcast(socket.data.roomCode);
+        return;
+      }
+      const started = await rooms.beginChallenge(socket.data.playerId, payload.commandId, payload.questionId);
+      await broadcast(started.code);
+      if (started.isNew) scheduleChallenge(started.code, started.questionId, started.roundId);
     });
     for (const event of ['hint:request', 'hint:confirm', 'hint:cancel'] as const) {
       register(socket, event, base, async (payload) => {
@@ -340,8 +393,56 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
       await broadcast(socket.data.roomCode);
     });
     register(socket, 'result:reveal', base, async (payload) => {
-      await rooms.reveal(socket.data.playerId, payload.commandId);
-      await broadcast(socket.data.roomCode);
+      const callerPlayerId = socket.data.playerId as string;
+      const callerSocketId = socket.id;
+      let targetRoomCode = socket.data.roomCode as string;
+      let evaluations: Record<string, SemanticEvaluation> | undefined;
+      let revealGuard: { connectionId: string; expectedRoundId?: string | null; expectedSubmissionFingerprint?: string } = {
+        connectionId: callerSocketId,
+      };
+      if (host.mode === 'openai-compatible' && !rooms.hasCommandResult(callerPlayerId, payload.commandId)) {
+        const prepared = rooms.prepareRevealEvaluations(callerPlayerId, callerSocketId);
+        targetRoomCode = prepared.code;
+        revealGuard = {
+          connectionId: callerSocketId,
+          expectedRoundId: prepared.roundId,
+          expectedSubmissionFingerprint: prepared.submissionFingerprint,
+        };
+        if (prepared.submissions.length > 0) {
+          try {
+            const key = `reveal:${prepared.code}:${prepared.roundId ?? ''}:${prepared.submissionFingerprint}`;
+            let evalPromise = inflightReveals.get(key);
+            if (!evalPromise) {
+              evalPromise = scheduler.evaluateSubmissions({
+                story: {
+                  storyId: prepared.story.storyId,
+                  title: prepared.story.title,
+                  noodle: prepared.story.noodle,
+                  answer: prepared.story.answer,
+                },
+                rubric: prepared.story.rubric.map((item) => ({
+                  id: item.id,
+                  kind: item.kind,
+                  core: item.core,
+                  reverse: item.reverse,
+                  weight: item.weight,
+                  keys: [...item.keys],
+                  label: rubricItemLabel(prepared.story, item),
+                })),
+                submissions: prepared.submissions,
+              }).then((result) => result ?? undefined).finally(() => inflightReveals.delete(key));
+              inflightReveals.set(key, evalPromise);
+            }
+            evaluations = await evalPromise;
+          } catch (error) {
+            const code = error instanceof HostError ? error.code : 'AI_UNAVAILABLE';
+            console.warn(JSON.stringify({ level: 'warn', message: 'semantic reveal evaluation failed, falling back to local scoring', code }));
+            evaluations = undefined;
+          }
+        }
+      }
+      await rooms.reveal(callerPlayerId, payload.commandId, evaluations, revealGuard);
+      await broadcast(targetRoomCode);
     });
     register(socket, 'result:advance', base, async (payload) => {
       await rooms.advanceResult(socket.data.playerId, payload.commandId);
@@ -406,7 +507,7 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
 
   for (const room of repository.list()) {
     for (const event of room.timeline) {
-      if (event.type === 'question' && event.status === 'pending') scheduleAnswer(room.code, event.questionId);
+      if (event.type === 'question' && event.status === 'pending') scheduleAnswer(room.code, event.questionId, room.roundId ?? null);
     }
   }
   const cleanup = setInterval(() => rooms.cleanupExpired(), 60 * 60_000);

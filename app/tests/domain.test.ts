@@ -3,6 +3,7 @@ import test from 'node:test';
 import { MemoryRoomRepository } from '../src/server/repository';
 import { RoomService } from '../src/server/room-service';
 import { PLAYER_COLORS } from '../src/shared/contracts';
+import { adjudicate } from '../src/server/ai/adjudicator';
 import { precisionForAttempts, rankRows, scoreSubmission } from '../src/server/scoring';
 import { STORIES } from '../src/server/content';
 import { DomainError } from '../src/server/types';
@@ -42,19 +43,19 @@ test('固定 8 席、颜色唯一、默认已准备，第 9 人无法加入', as
   await assert.rejects(service.join(room.code, '第九人', 'ninth'), /8 个席位/);
 });
 
-test('create / join 传入可选首选颜色：空闲时生效，被占用或无效时回退默认空闲颜色', async () => {
+test('create / join 传入可选首选颜色：空闲时生效，被占用或无效时按色相间距回退', async () => {
   const service = new RoomService(new MemoryRoomRepository(), () => 0);
   const { room, player: host } = await service.create('房主', 'host-color', 'c4');
   assert.equal(host.color, 'c4');
 
   const { player: guestSame } = await service.join(room.code, '撞色访客', 'guest-same', 'c4');
-  assert.equal(guestSame.color, 'c1', '首选颜色已被占用时应回退到第一个空闲颜色 c1');
+  assert.equal(guestSame.color, 'c1', '首选颜色已被占用时应回退到与已占色相距较远的空闲色');
 
   const { player: guestFree } = await service.join(room.code, '选色访客', 'guest-free', 'c6');
   assert.equal(guestFree.color, 'c6', '空闲首选颜色应直接生效');
 
   const { player: guestInvalid } = await service.join(room.code, '无效色访客', 'guest-invalid', 'c99' as 'c1');
-  assert.equal(guestInvalid.color, 'c2', '无效首选颜色应回退到第一个空闲颜色 c2');
+  assert.equal(guestInvalid.color, 'c11', '无效首选颜色应按当前占色情况选择色相分散的空闲色');
   assert.equal(PLAYER_COLORS.length, 16);
   const { player: guestC16 } = await service.join(room.code, '墨青访客', 'guest-c16', 'c16');
   assert.equal(guestC16.color, 'c16');
@@ -135,7 +136,11 @@ test('两名玩家从提名投票走到直接结算，积分跨轮且私人草�
   assert.equal(snapshot.phase, 'lobby');
   assert.equal(snapshot.roomScores[host.id], 1);
   assert.equal(snapshot.lockedStory, null);
+  assert.deepEqual(snapshot.playedStoryIds, ['ST-SEA']);
   assert.equal(snapshot.players.every((player) => player.ready), true);
+  await service.dissolve(host.id, 'clear-room-history');
+  assert.deepEqual(room.roomScores, {});
+  assert.deepEqual(room.playedStoryIds, []);
 });
 
 test('旧持久化房间停留在 intro 或 story 时仍可通过 advanceResult 推进', async () => {
@@ -430,4 +435,368 @@ test('多次提交递增 submitCount、按精准分折算最终分，同分时�
   assert.equal(r3?.precisionScore, 80);
   assert.equal(r3?.score, 80);
   assert.deepEqual(snap.result?.winnerIds, [p1.id]);
+});
+
+test('防否定作弊评分：QA-2 全否定错答得 0 分，混合分句独立判断，且每项含可读中文 label', () => {
+  const sea = STORIES[0]!;
+  const qa2Negative = {
+    event: '他并未遭遇海难，没有同伴，也没吃过人肉，没发现味道不同，更没有愧疚。他只是死于车祸。',
+    people: '',
+    motive: '',
+    twist: '',
+  };
+  const negativeResult = scoreSubmission(sea, qa2Negative);
+  assert.equal(negativeResult.score, 0);
+  assert.equal(negativeResult.coreCausal, 0);
+  assert.equal(negativeResult.reverse, 0);
+  for (const item of negativeResult.items) {
+    assert.ok(item.label && item.label.length > 0);
+    assert.equal(/\b[FCR]\d+\b/.test(item.label!), false, `label 不应暴露原始 ID: ${item.label}`);
+  }
+
+  const mixed = scoreSubmission(sea, {
+    event: '他并未遭遇海难，但同伴确实让他吃了同伴的肉。',
+    people: '',
+    motive: '',
+    twist: '',
+  });
+  assert.equal(mixed.items.find((item) => item.id === 'F1')?.matched, false);
+  assert.equal(mixed.items.find((item) => item.id === 'F2')?.matched, true);
+  assert.equal(mixed.items.find((item) => item.id === 'R1')?.matched, true);
+
+  const ball = STORIES.find((story) => story.storyId === 'ST-BALL')!;
+  const ballResult = scoreSubmission(ball, {
+    event: '小狗叼走了球，第二天男孩找到了球，交到新朋友所以不难过。',
+    people: '',
+    motive: '',
+    twist: '',
+  });
+  assert.equal(ballResult.score, 100);
+});
+
+test('语义评分传入 reveal 后支持同义改写满分并附 feedback 与 label', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-sem');
+  const { player: guest } = await service.join(room.code, '访客', 'g-sem');
+  await service.startGame(host.id, 'sg-sem', 'ST-SEA');
+  await service.lockSubmission(host.id, 'lock-sem', {
+    event: '船只失事后误食朋友躯体，多年后尝到正宗口味察觉差异',
+    people: '主角和伙伴',
+    motive: '内心极度自责',
+    twist: '当年煮的是伙伴的血肉',
+  });
+  await service.skipSubmission(guest.id, 'skip-sem');
+  await service.reveal(host.id, 'rev-sem', {
+    [host.id]: {
+      matchedIds: ['F1', 'F2', 'C1', 'R1', 'F3', 'INVALID_ID'],
+      feedback: '完整还原了失事、误食、口味差异与自责。',
+    },
+  });
+  const snap = service.snapshot(room, host.id);
+  const hostRow = snap.result?.rows?.find((row) => row.playerId === host.id);
+  const guestRow = snap.result?.rows?.find((row) => row.playerId === guest.id);
+  assert.equal(hostRow?.contentScore, 100);
+  assert.equal(hostRow?.score, 100);
+  assert.equal(hostRow?.feedback, '完整还原了失事、误食、口味差异与自责。');
+  assert.ok(hostRow?.items.every((item) => Boolean(item.label)));
+  assert.ok(guestRow?.items.every((item) => Boolean(item.label)));
+  assert.deepEqual(snap.result?.winnerIds, [host.id]);
+});
+
+test('对局中房主 leave 自动移交并写系统消息；房主断线离线时在线成员可揭晓', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-leave');
+  const { player: guest1 } = await service.join(room.code, '队友一', 'g1-leave');
+  const { player: guest2 } = await service.join(room.code, '队友二', 'g2-leave');
+  await service.startGame(host.id, 'sg-leave', 'ST-SEA');
+
+  // 房主主动离开：自动移交房主给最早加入的在线玩家并写系统消息
+  await service.leave(host.id, 'host-leave-game', 'h-leave');
+  assert.equal(host.online, false);
+  assert.equal(host.isHost, false);
+  assert.equal(guest1.isHost, true);
+  assert.equal(guest2.isHost, false);
+  assert.ok(room.timeline.some((event) => event.type === 'system' && event.text === '房主 暂时离开了会话，队友一 已接任房主。'));
+
+  // 新房主在线时，其他在线成员不能越权揭晓
+  await service.lockSubmission(guest1.id, 'g1-lock', perfectDraft);
+  await service.skipSubmission(guest2.id, 'g2-skip');
+  await assert.rejects(
+    service.reveal(guest2.id, 'non-host-reveal'),
+    (error: unknown) => error instanceof DomainError && error.code === 'HOST_ONLY',
+  );
+
+  // 新房主直接断线离线（未触发 leave）：在线成员可以揭晓，杜绝死锁
+  await service.disconnect(guest1.id, 'g1-leave');
+  await service.reveal(guest2.id, 'fallback-reveal');
+  assert.equal(room.phase, 'result');
+});
+
+test('addClue 同一 sourceQuestionId 幂等防重', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-clue');
+  const { player: guest } = await service.join(room.code, '访客', 'g-clue');
+  await service.startGame(host.id, 'sg-clue', 'ST-SEA');
+  const q1 = await service.askQuestion(host.id, 'q-clue', '多年前有海难吗？');
+  await service.completeQuestion(room.code, q1.questionId, { type: 'yes', text: '是。' });
+
+  await service.addClue(host.id, 'clue-1', { kind: 'fact', category: '时间', title: '过去有海难', sourceQuestionId: q1.questionId });
+  await service.addClue(guest.id, 'clue-2', { kind: 'fact', category: '时间', title: '重复标记的海难', sourceQuestionId: q1.questionId });
+  assert.equal(room.clues.length, 1);
+  assert.equal(room.clues[0]?.title, '过去有海难');
+
+  await service.addClue(guest.id, 'clue-hypo-1', { kind: 'hypothesis', category: '其他', title: '猜测A' });
+  await service.addClue(guest.id, 'clue-hypo-2', { kind: 'hypothesis', category: '其他', title: '猜测B' });
+  assert.equal(room.clues.length, 3);
+});
+
+test('连续 3 次非推进回答触发卡壳自动提示，多事实 coveredFactIds 推进里程碑，复核修正不改旧回答', async () => {
+  const story = STORIES[0]!;
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-stuck');
+  await service.join(room.code, '访客', 'g-stuck');
+  await service.startGame(host.id, 'sg-stuck', story.storyId);
+
+  for (const [idx, answerType] of (['unknown', 'irrelevant', 'split'] as const).entries()) {
+    const q = await service.askQuestion(host.id, `stuck-${idx}`, `卡壳问题 ${idx}`);
+    const res = adjudicate(story, q.questionId, {
+      subQuestions: [`卡壳问题 ${idx}`],
+      candidateFactIds: [],
+      polarity: 'affirmative',
+      compound: false,
+      falsePremise: false,
+      premises: [],
+      uncertainty: 0.5,
+      directAnswer: answerType,
+    }, []);
+    await service.completeQuestion(room.code, q.questionId, res);
+  }
+  const hintsAfter3 = room.timeline.filter((event) => event.type === 'hint' && event.trigger === 'auto');
+  assert.equal(hintsAfter3.length, 1);
+  assert.equal(hintsAfter3[0]?.type === 'hint' && hintsAfter3[0].level, 1);
+
+  // 第 4 次非推进回答不应立即重复推送 M2
+  const q4 = await service.askQuestion(host.id, 'stuck-3', '卡壳问题 3');
+  await service.completeQuestion(room.code, q4.questionId, adjudicate(story, q4.questionId, {
+    subQuestions: ['卡壳问题 3'], candidateFactIds: [], polarity: 'affirmative', compound: false,
+    falsePremise: false, premises: [], uncertainty: 0.5, directAnswer: 'premise',
+  }, []));
+  assert.equal(room.timeline.filter((event) => event.type === 'hint' && event.trigger === 'auto').length, 1);
+
+  // 独立复核修正：旧回答文本不变，新增 corrected 记录并更新 decisions
+  await service.beginChallenge(host.id, 'ch-q4', q4.questionId);
+  const correctedDecision = adjudicate(story, q4.questionId, {
+    subQuestions: ['卡壳问题 3'], candidateFactIds: ['ST-SEA.f01', 'ST-SEA.f03'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
+  }, [], { reviewMode: true });
+  await service.completeChallenge(room.code, q4.questionId, correctedDecision);
+  const oldAnswer = room.timeline.find((event) => event.type === 'answer' && event.questionId === q4.questionId);
+  assert.equal(oldAnswer?.type === 'answer' && oldAnswer.answerType, 'premise');
+  const correction = room.timeline.find((event) => event.type === 'correction' && event.questionId === q4.questionId);
+  assert.equal(correction?.type === 'correction' && correction.status, 'corrected');
+  assert.equal(correction?.type === 'correction' && correction.text, '复核修正：#Q4 更正为「是。」');
+  assert.equal(room.decisions[q4.questionId]?.answerType, 'yes');
+  assert.deepEqual(room.decisions[q4.questionId]?.coveredFactIds, ['ST-SEA.f01', 'ST-SEA.f03']);
+});
+
+test('整库 63 道题二级分类收敛为 9 个清晰分类且不含“汤”字', () => {
+  const allowed = new Set(['恐怖', '悬疑', '灵异', '心理', '现实惊悚', '都市惊悚', '空间', '温情', '搞笑']);
+  assert.equal(STORIES.length, 63);
+  const themes = new Set(STORIES.map((story) => story.theme));
+  assert.equal(themes.size, 9);
+  for (const theme of themes) {
+    assert.ok(allowed.has(theme), `未预期的二级分类: ${theme}`);
+    assert.equal(theme.includes('汤'), false, `二级分类不应包含“汤”字: ${theme}`);
+  }
+});
+
+test('本地防否定评分覆盖 Astra 反例：不吃/不可能全拒，转折词不误伤肯定分句', () => {
+  const sea = STORIES[0]!;
+  assert.equal(scoreSubmission(sea, { event: '他不吃人肉', people: '', motive: '', twist: '' }).score, 0);
+  const pivot = scoreSubmission(sea, { event: '他没有受伤但同伴救了他', people: '', motive: '', twist: '' });
+  assert.ok(pivot.score > 0, '转折词后的肯定事实不应被前文否定误杀');
+  assert.equal(pivot.items.find((item) => item.id === 'F2')?.matched, true);
+  assert.equal(
+    scoreSubmission(sea, {
+      event: '他不可能遭遇海难，不可能有同伴，不可能愧疚，不可能吃人肉，不可能味道不同',
+      people: '',
+      motive: '',
+      twist: '',
+    }).score,
+    0,
+  );
+  // 双重否定外层前缀（ST-BALL「并非不难过」）不能得分
+  const ball = STORIES.find((item) => item.storyId === 'ST-BALL')!;
+  assert.equal(scoreSubmission(ball, { event: '并非不难过', people: '', motive: '', twist: '' }).score, 0);
+  assert.ok(scoreSubmission(ball, { event: '她一点都不难过', people: '', motive: '', twist: '' }).score > 0);
+});
+
+test('reveal 校验提交指纹与轮次：评分期间重交答案拒绝旧评分，结算行按服务端 rankRows 顺序下发，房主离线支持再来一局', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-fp');
+  const { player: guest } = await service.join(room.code, '访客', 'g-fp');
+  await service.startGame(host.id, 'sg-fp', 'ST-SEA');
+
+  await service.lockSubmission(host.id, 'lock-h1', perfectDraft);
+  await service.lockSubmission(guest.id, 'lock-g1', perfectDraft);
+  const prepared = service.prepareRevealEvaluations(host.id, 'h-fp');
+
+  // 语义评分进行中，访客修改提交为“完全不知道”
+  await service.lockSubmission(guest.id, 'lock-g2', { event: '完全不知道', people: '', motive: '', twist: '' });
+  await assert.rejects(
+    service.reveal(
+      host.id,
+      'rev-stale-fp',
+      { [guest.id]: { matchedIds: ['F1', 'F2', 'C1', 'R1', 'F3'] } },
+      {
+        connectionId: 'h-fp',
+        expectedRoundId: prepared.roundId,
+        expectedSubmissionFingerprint: prepared.submissionFingerprint,
+      },
+    ),
+    (error: unknown) => error instanceof DomainError && error.code === 'SUBMISSIONS_CHANGED',
+  );
+
+  // 轮次不匹配时拒绝揭晓
+  await assert.rejects(
+    service.reveal(host.id, 'rev-stale-round', undefined, { expectedRoundId: 'wrong-round-id' }),
+    (error: unknown) => error instanceof DomainError && error.code === 'ROUND_CHANGED',
+  );
+
+  // 正常揭晓：rows 已按 rankRows 排序（host 100 分排第一，guest 0 分排第二）
+  const latest = service.prepareRevealEvaluations(host.id, 'h-fp');
+  await service.reveal(host.id, 'rev-ok', undefined, {
+    connectionId: 'h-fp',
+    expectedRoundId: latest.roundId,
+    expectedSubmissionFingerprint: latest.submissionFingerprint,
+  });
+  const snap = service.snapshot(room, guest.id);
+  assert.equal(snap.result?.rows?.[0]?.playerId, host.id);
+  assert.equal(snap.result?.rows?.[1]?.playerId, guest.id);
+  assert.equal(snap.result?.rows?.[1]?.score, 0);
+
+  // 房主离线时，在线成员可在结算页发起再来一局并接任房主
+  await service.disconnect(host.id, 'h-fp');
+  await service.again(guest.id, 'again-offline-host');
+  assert.equal(room.phase, 'lobby');
+  assert.equal(guest.isHost, true);
+  assert.equal(host.isHost, false);
+});
+
+test('复核修正同步已确认线索、validAnswerCount 与 coveredFactIds', async () => {
+  const story = STORIES[0]!;
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-sync');
+  await service.join(room.code, '访客', 'g-sync');
+  await service.startGame(host.id, 'sg-sync', story.storyId);
+
+  // 1. 原回答 yes -> 已记为线索 -> 复核更正为 unknown：撤销线索、禁止再记、validAnswerCount 归 0
+  const q1 = await service.askQuestion(host.id, 'q-sync-1', '多年前发生过海难吗？');
+  await service.completeQuestion(room.code, q1.questionId, adjudicate(story, q1.questionId, {
+    subQuestions: ['多年前发生过海难吗？'], candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
+  }, []));
+  assert.equal(room.validAnswerCount, 1);
+  await service.addClue(host.id, 'clue-sync-1', { kind: 'fact', category: '时间', title: '#Q1 多年前发生过海难吗？ → 是。', sourceQuestionId: q1.questionId });
+  assert.equal(room.clues.length, 1);
+
+  await service.beginChallenge(host.id, 'ch-sync-1', q1.questionId);
+  await service.completeChallenge(room.code, q1.questionId, adjudicate(story, q1.questionId, {
+    subQuestions: ['多年前发生过海难吗？'], candidateFactIds: [], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.9, directAnswer: 'unknown',
+  }, [], { reviewMode: true }));
+  assert.equal(room.clues.length, 0, '更正为不可作事实的回答后应撤销原已确认线索');
+  assert.equal(room.validAnswerCount, 0, '更正为 unknown 后有效回答数应同步回落');
+  await assert.rejects(
+    service.addClue(host.id, 'clue-sync-1b', { kind: 'fact', category: '时间', title: '无效重记', sourceQuestionId: q1.questionId }),
+    (error: unknown) => error instanceof DomainError && error.code === 'INVALID_FACT_SOURCE',
+  );
+
+  // 2. 原回答 split -> 复核更正为 yes：允许记为线索，且 correction 事件携带 newAnswerType/newText
+  const q2 = await service.askQuestion(host.id, 'q-sync-2', '同伴骗他喝了人肉汤吗？');
+  await service.completeQuestion(room.code, q2.questionId, adjudicate(story, q2.questionId, {
+    subQuestions: ['同伴骗他喝了人肉汤吗？'], candidateFactIds: [], polarity: 'affirmative',
+    compound: true, falsePremise: false, premises: [], uncertainty: 0.4, directAnswer: 'split',
+  }, []));
+  await service.beginChallenge(host.id, 'ch-sync-2', q2.questionId);
+  await service.completeChallenge(room.code, q2.questionId, adjudicate(story, q2.questionId, {
+    subQuestions: ['同伴骗他喝了人肉汤吗？'], candidateFactIds: ['ST-SEA.f02', 'ST-SEA.f03'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
+  }, [], { reviewMode: true }));
+  const corr2 = room.timeline.find((event) => event.type === 'correction' && event.questionId === q2.questionId);
+  assert.equal(corr2?.type === 'correction' && corr2.newAnswerType, 'yes');
+  assert.equal(corr2?.type === 'correction' && corr2.newText, '是。');
+  assert.equal(room.validAnswerCount, 1);
+  await service.addClue(host.id, 'clue-sync-2', { kind: 'fact', category: '手法', title: '#Q2 同伴骗他喝了人肉汤吗？ → 是。', sourceQuestionId: q2.questionId });
+  assert.equal(room.clues.length, 1);
+
+  // 3. 复核保持同一 answerType 但扩展 coveredFactIds 时应保留新决策
+  await service.beginChallenge(host.id, 'ch-sync-2b', q2.questionId);
+  await service.completeChallenge(room.code, q2.questionId, adjudicate(story, q2.questionId, {
+    subQuestions: ['同伴骗他喝了人肉汤吗？'], candidateFactIds: ['ST-SEA.f01', 'ST-SEA.f02', 'ST-SEA.f03'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
+  }, [], { reviewMode: true }));
+  assert.deepEqual(room.decisions[q2.questionId]?.coveredFactIds, ['ST-SEA.f01', 'ST-SEA.f02', 'ST-SEA.f03']);
+
+  // 4. 原回答 yes 复核改为 no 后，旧客户端延迟发来的旧答案线索必须按当前有效裁决重写
+  const q3 = await service.askQuestion(host.id, 'q-sync-3', '他在餐厅中毒了吗？');
+  await service.completeQuestion(room.code, q3.questionId, adjudicate(story, q3.questionId, {
+    subQuestions: ['他在餐厅中毒了吗？'], candidateFactIds: ['ST-SEA.f04'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.2, directAnswer: 'yes',
+  }, []));
+  await service.beginChallenge(host.id, 'ch-sync-3', q3.questionId);
+  await service.completeChallenge(room.code, q3.questionId, adjudicate(story, q3.questionId, {
+    subQuestions: ['他在餐厅中毒了吗？'], candidateFactIds: ['ST-SEA.f04'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'no',
+  }, [], { reviewMode: true }));
+  await service.addClue(host.id, 'clue-stale-yes', {
+    kind: 'fact',
+    category: '其他',
+    title: '#Q3 他在餐厅中毒了吗？ → 是。',
+    sourceQuestionId: q3.questionId,
+  });
+  const staleSynced = room.clues.find((clue) => clue.sourceQuestionId === q3.questionId);
+  assert.equal(staleSynced?.title, '#Q3 他在餐厅中毒了吗？ → 不是。');
+
+  // 5. 反向更正（no -> yes）无箭头旧标题（含“不是。”后缀）及 120 字满长标题均完整保留有效结论
+  const q4 = await service.askQuestion(host.id, 'q-sync-4', '他多年前遇到海难了吗？');
+  await service.completeQuestion(room.code, q4.questionId, adjudicate(story, q4.questionId, {
+    subQuestions: ['他多年前遇到海难了吗？'], candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.2, directAnswer: 'no',
+  }, []));
+  await service.beginChallenge(host.id, 'ch-sync-4', q4.questionId);
+  await service.completeChallenge(room.code, q4.questionId, adjudicate(story, q4.questionId, {
+    subQuestions: ['他多年前遇到海难了吗？'], candidateFactIds: ['ST-SEA.f01'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
+  }, [], { reviewMode: true }));
+  await service.addClue(host.id, 'clue-stale-no-plain', {
+    kind: 'fact',
+    category: '其他',
+    title: '#Q4 他多年前遇到海难了吗？ 不是。',
+    sourceQuestionId: q4.questionId,
+  });
+  const reverseSynced = room.clues.find((clue) => clue.sourceQuestionId === q4.questionId);
+  assert.equal(reverseSynced?.title, '#Q4 他多年前遇到海难了吗？ → 是。');
+
+  const q5 = await service.askQuestion(host.id, 'q-sync-5', '超长标题测试');
+  await service.completeQuestion(room.code, q5.questionId, adjudicate(story, q5.questionId, {
+    subQuestions: ['超长标题测试'], candidateFactIds: ['ST-SEA.f02'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.2, directAnswer: 'no',
+  }, []));
+  await service.beginChallenge(host.id, 'ch-sync-5', q5.questionId);
+  await service.completeChallenge(room.code, q5.questionId, adjudicate(story, q5.questionId, {
+    subQuestions: ['超长标题测试'], candidateFactIds: ['ST-SEA.f02'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'both',
+  }, [], { reviewMode: true }));
+  const longTitle = `${'长'.repeat(117)}不是。`;
+  assert.equal(longTitle.length, 120);
+  await service.addClue(host.id, 'clue-stale-long', {
+    kind: 'fact',
+    category: '其他',
+    title: longTitle,
+    sourceQuestionId: q5.questionId,
+  });
+  const longSynced = room.clues.find((clue) => clue.sourceQuestionId === q5.questionId);
+  assert.ok(longSynced && longSynced.title.length <= 120);
+  assert.equal(longSynced?.title.endsWith(' → 是也不是。'), true);
 });

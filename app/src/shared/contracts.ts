@@ -131,8 +131,10 @@ export interface CorrectionEvent {
   type: 'correction';
   at: number;
   questionId: string;
-  status: 'confirmed' | 'pending';
+  status: 'confirmed' | 'pending' | 'corrected';
   text: string;
+  newAnswerType?: AnswerType;
+  newText?: string;
 }
 
 export type TimelineEvent = DiscussionEvent | QuestionEvent | AnswerEvent | SystemEvent | HintEvent | ChallengeEvent | CorrectionEvent;
@@ -159,6 +161,7 @@ export interface RubricResultItem {
   reverse: boolean;
   weight: number;
   matched: boolean;
+  label?: string;
 }
 
 export interface ResultRow {
@@ -172,6 +175,7 @@ export interface ResultRow {
   coreCausal: number;
   reverse: number;
   eligible: boolean;
+  feedback?: string;
   items: RubricResultItem[];
 }
 
@@ -202,6 +206,7 @@ export interface RoomSnapshot {
   mySubmission: SubmissionView;
   result: ResultView | null;
   roomScores: Record<string, number>;
+  playedStoryIds: string[];
   hostMode: HostMode;
   hintRequest: HintRequestView | null;
   seq: number;

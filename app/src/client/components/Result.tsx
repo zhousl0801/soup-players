@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { FinalDraft, RoomSnapshot } from '../../shared/contracts';
+import { useEffect, useRef, useState } from 'react';
+import type { FinalDraft, RoomSnapshot, RubricResultItem } from '../../shared/contracts';
 import { useCommands } from '../command-context';
 import { ClaudeMark, MemberAvatar } from './Claude';
 
@@ -8,7 +8,8 @@ function draftText(draft: FinalDraft | null): string {
   return [draft.event, draft.people, draft.motive, draft.twist].filter(Boolean).join('；');
 }
 
-function rubricLabel(item: { kind: 'fact' | 'causal'; core: boolean; reverse: boolean }): string {
+function rubricLabel(item: RubricResultItem): string {
+  if (item.label?.trim()) return item.label.trim();
   if (item.reverse) return '核心反转';
   if (item.kind === 'causal' && item.core) return '核心因果';
   if (item.kind === 'causal') return '因果要点';
@@ -18,8 +19,16 @@ function rubricLabel(item: { kind: 'fact' | 'causal'; core: boolean; reverse: bo
 export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave: () => void }) {
   const { run, busy } = useCommands();
   const [confirmDissolve, setConfirmDissolve] = useState(false);
+  const confirmRef = useRef<HTMLElement>(null);
   const me = snapshot.players.find((player) => player.id === snapshot.meId);
   const result = snapshot.result;
+
+  useEffect(() => {
+    if (confirmDissolve) {
+      confirmRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [confirmDissolve]);
+
   if (!result) return null;
 
   const winners = result.winnerIds ?? [];
@@ -27,7 +36,32 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
     .map((id) => snapshot.players.find((player) => player.id === id)?.nickname)
     .filter(Boolean)
     .join('、');
-  const topScore = result.rows?.find((row) => winners.includes(row.playerId))?.score;
+  const attemptsOf = (submitCount?: number) => (
+    typeof submitCount === 'number' && submitCount > 0 ? submitCount : Number.MAX_SAFE_INTEGER
+  );
+  const sortedRows = (result.rows ?? []).slice().sort((a, b) => (
+    b.score - a.score
+    || b.coreCausal - a.coreCausal
+    || b.reverse - a.reverse
+    || attemptsOf(a.submitCount) - attemptsOf(b.submitCount)
+    || a.playerId.localeCompare(b.playerId)
+  ));
+  const rowRanks = sortedRows.reduce<number[]>((acc, row, index) => {
+    if (index === 0) {
+      acc.push(1);
+      return acc;
+    }
+    const prev = sortedRows[index - 1]!;
+    const tied = row.score === prev.score
+      && row.coreCausal === prev.coreCausal
+      && row.reverse === prev.reverse
+      && attemptsOf(row.submitCount) === attemptsOf(prev.submitCount);
+    acc.push(tied ? acc[index - 1]! : index + 1);
+    return acc;
+  }, []);
+  const hostOnline = snapshot.players.some((player) => player.isHost && player.online);
+  const canStartAgain = Boolean(me?.isHost || !hostOnline);
+  const topScore = sortedRows.find((row) => winners.includes(row.playerId))?.score;
   const isLegacyIncomplete = result.stage !== 'scores';
 
   return (
@@ -77,13 +111,14 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
             <details className="disclosure-card">
               <summary>逐人提交与评分明细</summary>
               <div className="disclosure-content result-rows">
-                {result.rows?.map((row) => {
+                {sortedRows.map((row, index) => {
                   const player = snapshot.players.find((item) => item.id === row.playerId);
                   const isWinner = winners.includes(row.playerId);
                   return (
                     <article className={`score-row-card ${isWinner ? 'winner' : ''}`} key={row.playerId}>
                       <div className="score-row-head">
                         <span className="standing-player">
+                          <span className={`rank-badge ${isWinner ? 'is-winner' : ''}`}>#{rowRanks[index]}</span>
                           <MemberAvatar name={player?.nickname ?? '?'} color={player?.color ?? 'c1'} size="sm" />
                           <strong>{player?.nickname ?? '成员'}</strong>
                           {isWinner && <span className="winner-badge">最佳</span>}
@@ -95,6 +130,7 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
                           ? `内容 ${row.contentScore} 分 · 提交 ${row.submitCount} 次 · 精准分 ${row.precisionScore} · 核心因果 ${Math.round(row.coreCausal * 100)}% · 关键反转 ${Math.round(row.reverse * 100)}%`
                           : `核心因果 ${Math.round(row.coreCausal * 100)}% · 关键反转 ${Math.round(row.reverse * 100)}% · ${row.status === 'locked' ? '已提交' : row.status === 'skip' ? '已跳过' : '缺交'}`}
                       </p>
+                      {row.feedback?.trim() && <p className="score-feedback">{row.feedback.trim()}</p>}
                       {row.draft && <p className="submission-text">{draftText(row.draft)}</p>}
                       <div className="rubric-items">
                         {row.items.map((item) => (
@@ -127,7 +163,7 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
         )}
 
         <div className="result-actions">
-          {me?.isHost && !isLegacyIncomplete && (
+          {canStartAgain && !isLegacyIncomplete && (
             <button type="button" className="btn primary" disabled={busy} onClick={() => void run('room:again')}>再来一局</button>
           )}
           <button type="button" className="btn" onClick={onLeave}>离开会话</button>
@@ -137,7 +173,7 @@ export function Result({ snapshot, onLeave }: { snapshot: RoomSnapshot; onLeave:
         </div>
 
         {confirmDissolve && me?.isHost && (
-          <section className="danger-confirm" role="alert">
+          <section ref={confirmRef} className="danger-confirm" role="alert">
             <div>
               <strong>确定解散房间？</strong>
               <p>所有成员将无法继续，本房间累计积分会被清空且无法撤销。</p>

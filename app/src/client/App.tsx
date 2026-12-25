@@ -16,10 +16,44 @@ import { Result } from './components/Result';
 import { useFocusTrap } from './use-focus-trap';
 
 const STALE_SESSION_CODES = new Set(['INVALID_SESSION', 'ROOM_NOT_FOUND', 'ROOM_DISSOLVED']);
+const MISSING_ROOM_CODES = new Set(['ROOM_NOT_FOUND', 'ROOM_DISSOLVED']);
+const LAST_ROOM_KEY = 'soup:last-room';
+
+function setLastRoom(code: string): void {
+  try {
+    localStorage.setItem(LAST_ROOM_KEY, code);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearLastRoom(expectedCode?: string): void {
+  try {
+    if (expectedCode) {
+      const current = localStorage.getItem(LAST_ROOM_KEY)?.trim().toUpperCase();
+      if (current !== expectedCode.trim().toUpperCase()) return;
+    }
+    localStorage.removeItem(LAST_ROOM_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadPreferredColor(): ColorId {
-  const raw = localStorage.getItem('soup:color');
-  return PLAYER_COLORS.some((item) => item.id === raw) ? (raw as ColorId) : 'c1';
+  try {
+    const raw = localStorage.getItem('soup:color');
+    return PLAYER_COLORS.some((item) => item.id === raw) ? (raw as ColorId) : 'c1';
+  } catch {
+    return 'c1';
+  }
+}
+
+function loadSavedNickname(): string {
+  try {
+    return localStorage.getItem('soup:nickname') ?? '山林';
+  } catch {
+    return '山林';
+  }
 }
 
 function SidebarToggleIcon() {
@@ -84,8 +118,9 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [localNickname, setLocalNickname] = useState(() => localStorage.getItem('soup:nickname') ?? '山林');
+  const [localNickname, setLocalNickname] = useState(loadSavedNickname);
   const [localColor, setLocalColor] = useState<ColorId>(loadPreferredColor);
   const [editNickname, setEditNickname] = useState('');
   const [editColor, setEditColor] = useState<ColorId>('c1');
@@ -100,6 +135,8 @@ export function App() {
   const mobileCloseRef = useRef<HTMLButtonElement>(null);
   const settingsDialogRef = useRef<HTMLDivElement>(null);
   const settingsCloseRef = useRef<HTMLButtonElement>(null);
+  const leaveDialogRef = useRef<HTMLDivElement>(null);
+  const leaveCancelRef = useRef<HTMLButtonElement>(null);
   const copyTimer = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
@@ -112,8 +149,21 @@ export function App() {
     };
   }, []);
 
-  useFocusTrap(mobileMenuOpen && !settingsOpen, sidebarRef, mobileCloseRef, () => setMobileMenuOpen(false));
-  useFocusTrap(settingsOpen, settingsDialogRef, settingsCloseRef, () => setSettingsOpen(false));
+  useEffect(() => {
+    if (!message) return;
+    const timer = window.setTimeout(() => setMessage(''), 5000);
+    return () => window.clearTimeout(timer);
+  }, [message]);
+
+  useEffect(() => {
+    if (!snapshot || (snapshot.phase !== 'game' && snapshot.phase !== 'result')) {
+      setLeaveConfirmOpen(false);
+    }
+  }, [snapshot?.phase, snapshot?.code]);
+
+  useFocusTrap(mobileMenuOpen && !settingsOpen && !leaveConfirmOpen, sidebarRef, mobileCloseRef, () => setMobileMenuOpen(false));
+  useFocusTrap(settingsOpen && !leaveConfirmOpen, settingsDialogRef, settingsCloseRef, () => setSettingsOpen(false));
+  useFocusTrap(leaveConfirmOpen, leaveDialogRef, leaveCancelRef, () => setLeaveConfirmOpen(false));
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -146,6 +196,7 @@ export function App() {
   useEffect(() => {
     const onSnapshot = (next: RoomSnapshot) => {
       if (!snapshotRef.current || snapshotRef.current.code !== next.code) return;
+      if (next.phase === 'dissolved') clearLastRoom(next.code);
       snapshotRef.current = next;
       setSnapshot(next);
     };
@@ -166,7 +217,18 @@ export function App() {
         .then(onJoined)
         .catch((error: unknown) => {
           const reason = error instanceof Error ? error.message : '连接失败';
-          if (error instanceof CommandError && STALE_SESSION_CODES.has(error.code)) clearSession(code);
+          if (error instanceof CommandError && STALE_SESSION_CODES.has(error.code)) {
+            clearSession(code);
+            clearLastRoom(code);
+          }
+          if (error instanceof CommandError && MISSING_ROOM_CODES.has(error.code)) {
+            const url = new URL(location.href);
+            if (url.searchParams.get('room')?.trim().toUpperCase() === code) {
+              url.searchParams.delete('room');
+              history.replaceState({}, '', url);
+            }
+            setHomeResetNonce((value) => value + 1);
+          }
           snapshotRef.current = null;
           setSnapshot(null);
           if (socket.connected) socket.disconnect();
@@ -212,7 +274,7 @@ export function App() {
       const body = typeof payload === 'object' && payload !== null
         ? { ...payload, commandId: (payload as { commandId?: string }).commandId ?? commandId() }
         : payload;
-      await emitCommand(event, body);
+      await emitCommand(event, body, event === 'result:reveal' ? 12_000 : 10_000);
       setMessage('');
       return true;
     } catch (error) {
@@ -231,6 +293,7 @@ export function App() {
     setMessage('');
     setMobileMenuOpen(false);
     setSettingsOpen(false);
+    setLeaveConfirmOpen(false);
     setHomeResetNonce((value) => value + 1);
     const url = new URL(location.href);
     url.searchParams.delete('room');
@@ -238,11 +301,17 @@ export function App() {
   }, []);
 
   const resetToHome = useCallback((codeToClear?: string) => {
-    if (codeToClear) clearSession(codeToClear);
+    if (codeToClear) {
+      clearSession(codeToClear);
+      clearLastRoom(codeToClear);
+    } else {
+      clearLastRoom();
+    }
     startNewHomeSession();
   }, [startNewHomeSession]);
 
-  const leaveRoom = useCallback(() => {
+  const executeLeave = useCallback(() => {
+    setLeaveConfirmOpen(false);
     if (!snapshot) {
       startNewHomeSession();
       return;
@@ -258,16 +327,31 @@ export function App() {
         if (snapshot.phase === 'dissolved') resetToHome(code);
         return;
       }
-      if (shouldClear) clearSession(code);
+      if (shouldClear) {
+        clearSession(code);
+        clearLastRoom(code);
+      } else {
+        setLastRoom(code);
+      }
       snapshotRef.current = null;
       setSnapshot(null);
       setMobileMenuOpen(false);
       setSettingsOpen(false);
+      setHomeResetNonce((value) => value + 1);
       const url = new URL(location.href);
       url.searchParams.delete('room');
       history.replaceState({}, '', url);
     });
-  }, [snapshot, run, resetToHome]);
+  }, [snapshot, run, resetToHome, startNewHomeSession]);
+
+  const requestLeave = useCallback(() => {
+    if (snapshot && (snapshot.phase === 'game' || snapshot.phase === 'result')) {
+      setMobileMenuOpen(false);
+      setLeaveConfirmOpen(true);
+      return;
+    }
+    executeLeave();
+  }, [snapshot, executeLeave]);
 
   function openSettings(): void {
     setEditNickname(me?.nickname ?? localNickname);
@@ -319,6 +403,7 @@ export function App() {
   const displayName = me?.nickname ?? localNickname;
   const displayColor = me?.color ?? localColor;
   const sortedPlayers = snapshot ? snapshot.players.slice().sort((a, b) => a.seat - b.seat) : [];
+  const hasPlayedStories = Boolean(snapshot?.playedStoryIds.length);
   const inActiveRoom = Boolean(snapshot && snapshot.phase !== 'dissolved');
   const editableSettings = !snapshot || snapshot.phase === 'lobby';
   const hasTakenColor = Boolean(
@@ -347,19 +432,19 @@ export function App() {
       <Game
         key={`${snapshot.code}:${snapshot.roundId ?? snapshot.lockedStory?.storyId ?? ''}`}
         snapshot={snapshot}
-        onLeave={leaveRoom}
+        onLeave={requestLeave}
         onOpenSidebar={() => setMobileMenuOpen(true)}
       />
     );
   }
-  if (snapshot?.phase === 'result') content = <Result snapshot={snapshot} onLeave={leaveRoom} />;
+  if (snapshot?.phase === 'result') content = <Result snapshot={snapshot} onLeave={requestLeave} />;
   if (snapshot?.phase === 'dissolved') {
     content = (
       <main className="center-state">
         <ClaudeMark size={36} />
         <h1>房间已解散</h1>
         <p>该房间已解散，累计积分已清空。</p>
-        <button className="btn primary" onClick={leaveRoom}>返回首页</button>
+        <button className="btn primary" onClick={executeLeave}>返回首页</button>
       </main>
     );
   }
@@ -409,7 +494,7 @@ export function App() {
               className="sidebar-new-chat"
               disabled={busy || autoResuming || homeBusy}
               onClick={() => {
-                if (snapshot?.phase === 'dissolved') leaveRoom();
+                if (snapshot?.phase === 'dissolved') executeLeave();
                 else startNewHomeSession();
               }}
               title="新建会话"
@@ -439,6 +524,7 @@ export function App() {
               <div className="sidebar-members">
                 <div className="sidebar-section-header">
                   <span className="sidebar-section-title">成员 {snapshot.players.length}/8</span>
+                  {hasPlayedStories && <span className="sidebar-score-heading">房间积分</span>}
                 </div>
                 <ul className="sidebar-member-list">
                   {sortedPlayers.map((player) => (
@@ -449,6 +535,11 @@ export function App() {
                         {player.id === snapshot.meId && <span className="sidebar-me-tag">我</span>}
                       </span>
                       {player.isHost && <span className="sidebar-host-tag">房主</span>}
+                      {hasPlayedStories && (
+                        <span className="sidebar-member-score" aria-label={`${player.nickname}房间累计积分 ${snapshot.roomScores[player.id] ?? 0} 分`}>
+                          {snapshot.roomScores[player.id] ?? 0} 分
+                        </span>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -458,7 +549,7 @@ export function App() {
                 type="button"
                 className="sidebar-leave-btn"
                 disabled={busy}
-                onClick={leaveRoom}
+                onClick={requestLeave}
               >
                 离开会话
               </button>
@@ -598,12 +689,48 @@ export function App() {
         </div>
       )}
 
+      {leaveConfirmOpen && snapshot && (
+        <div className="modal-mask" onClick={() => setLeaveConfirmOpen(false)}>
+          <div
+            ref={leaveDialogRef}
+            className="settings-modal confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="leave-confirm-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 id="leave-confirm-title">确定离开会话？</h2>
+              <button type="button" className="icon-btn" onClick={() => setLeaveConfirmOpen(false)} aria-label="取消离开">
+                <CloseIcon />
+              </button>
+            </div>
+            <div className="settings-body">
+              <p className="confirm-modal-copy">
+                {me?.isHost
+                  ? '你暂时离开后，房主将移交其他在线成员，你可从首页返回。'
+                  : '离开后可从首页快速返回当前会话。'}
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button ref={leaveCancelRef} type="button" className="btn ghost" onClick={() => setLeaveConfirmOpen(false)}>
+                取消
+              </button>
+              <button type="button" className="btn primary" disabled={busy} onClick={executeLeave}>
+                确认离开
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {snapshot && !connected && (
         <div className="connection-banner" role="status">正在重连，会话记录会保留…</div>
       )}
       {message && (
         <button type="button" className="toast" onClick={() => setMessage('')} aria-label="关闭提示">
-          {message}
+          <span className="toast-text">{message}</span>
+          <span className="toast-close" aria-hidden="true">×</span>
         </button>
       )}
     </CommandContext.Provider>

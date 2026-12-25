@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
-import type { HostMode } from '../shared/contracts.js';
+import type { AnswerType, FinalDraft, HostMode } from '../shared/contracts.js';
 import type { StoryDefinition } from './content.js';
 
 /** Read a secret from a *_FILE path (e.g. Docker secret /run/secrets/*) first, then fall back to direct env var. */
@@ -22,7 +22,7 @@ export function readSecretEnv(envName: string, fileEnvName: string): string | un
 }
 
 export interface HostAnswer {
-  type: 'yes' | 'no' | 'both' | 'irrelevant' | 'unknown' | 'split' | 'premise';
+  type: AnswerType;
   text: string;
 }
 
@@ -34,6 +34,7 @@ export interface QuestionUnderstanding {
   falsePremise: boolean;
   premises: string[];
   uncertainty: number;
+  directAnswer?: AnswerType;
 }
 
 export interface UnderstandRequest {
@@ -42,12 +43,28 @@ export interface UnderstandRequest {
   story: Pick<StoryDefinition, 'storyId' | 'title' | 'noodle' | 'bankVersion' | 'schemaVersion' | 'promptVersion' | 'modelPolicyVersion'>;
   factOptions: Array<{ factId: string; type: string; statement: string; patterns: string[] }>;
   history: Array<{ questionId: string; question: string; answer: string }>;
+  truth?: string;
+  reviewMode?: boolean;
   signal?: AbortSignal;
   consumeRetryBudget?: () => boolean;
 }
 
+export interface EvaluateSubmissionsRequest {
+  story: Pick<StoryDefinition, 'storyId' | 'title' | 'noodle' | 'answer'>;
+  rubric: Array<{ id: string; kind: 'fact' | 'causal'; core: boolean; reverse: boolean; weight: number; keys: string[]; label: string }>;
+  submissions: Array<{ playerId: string; draft: FinalDraft }>;
+  signal?: AbortSignal;
+  consumeRetryBudget?: () => boolean;
+}
+
+export interface SemanticEvaluation {
+  matchedIds: string[];
+  feedback?: string;
+}
+
 export interface HostAdapter {
   understand(request: UnderstandRequest): Promise<QuestionUnderstanding>;
+  evaluateSubmissions?(request: EvaluateSubmissionsRequest): Promise<Record<string, SemanticEvaluation>>;
 }
 
 export class HostError extends Error {
@@ -64,6 +81,15 @@ const understandingSchema = z.object({
   falsePremise: z.boolean(),
   premises: z.array(z.string().max(300)).max(10),
   uncertainty: z.number().min(0).max(1),
+  directAnswer: z.enum(['yes', 'no', 'both', 'irrelevant', 'unknown', 'split', 'premise']).optional(),
+}).strict();
+
+const evaluationResponseSchema = z.object({
+  evaluations: z.array(z.object({
+    playerId: z.string().min(1).max(100),
+    matchedIds: z.array(z.string().max(100)).max(50),
+    feedback: z.string().max(200).optional(),
+  }).strict()).max(16),
 }).strict();
 
 /** Deterministic offline adapter used for development and explicit no-key fallback. */
@@ -111,37 +137,26 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** OpenAI-compatible structured understander. The deterministic adjudicator remains authoritative. */
+/** OpenAI-compatible structured adjudicator and semantic scorer. */
 export class OpenAICompatibleHost implements HostAdapter {
   constructor(
     private readonly config: { apiKey: string; baseURL: string; model: string; maxTokens: number },
   ) {}
 
-  async understand(request: UnderstandRequest): Promise<QuestionUnderstanding> {
+  private async requestJsonCompletion(
+    messages: Array<{ role: 'system' | 'user'; content: string }>,
+    options: { signal?: AbortSignal; consumeRetryBudget?: () => boolean; maxTokens?: number },
+  ): Promise<unknown> {
     const body = JSON.stringify({
       model: this.config.model,
       temperature: 0,
-      max_tokens: this.config.maxTokens,
+      max_tokens: options.maxTokens ?? this.config.maxTokens,
       response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content: '你是问题理解器，不是主持人。只输出 JSON，不要回答海龟汤。字段：subQuestions string[], candidateFactIds string[], polarity("affirmative"|"negative"|"unclear"), compound boolean, falsePremise boolean, premises string[], uncertainty number(0..1)。candidateFactIds 只能从给定事实选项选择；不知道则为空。polarity 表示原始问题对候选事实的提问极性，不表示答案。不要增加事实，不要输出汤底。简洁思考并直接输出严格 JSON。',
-        },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            question: request.question,
-            story: request.story,
-            factOptions: request.factOptions.map(({ factId, type, statement }) => ({ factId, type, statement })),
-            publicHistory: request.history,
-          }),
-        },
-      ],
+      messages,
     });
     const tryConsumeRetry = (attempt: number): boolean => {
       if (attempt >= RETRY_DELAYS_MS.length) return false;
-      return request.consumeRetryBudget ? request.consumeRetryBudget() : true;
+      return options.consumeRetryBudget ? options.consumeRetryBudget() : true;
     };
 
     let payload: { choices?: Array<{ message?: { content?: string } }> } | undefined;
@@ -155,18 +170,18 @@ export class OpenAICompatibleHost implements HostAdapter {
             authorization: `Bearer ${this.config.apiKey}`,
           },
           body,
-          signal: request.signal,
+          signal: options.signal,
         });
       } catch (error) {
-        const isAbort = Boolean(request.signal?.aborted) || (error instanceof Error && error.name === 'AbortError');
+        const isAbort = Boolean(options.signal?.aborted) || (error instanceof Error && error.name === 'AbortError');
         if (isAbort || !tryConsumeRetry(attempt)) throw error;
-        await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, request.signal);
+        await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, options.signal);
         continue;
       }
       if (!response.ok) {
         if (RETRYABLE_STATUSES.has(response.status) && tryConsumeRetry(attempt)) {
           await response.body?.cancel().catch(() => undefined);
-          await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, request.signal);
+          await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, options.signal);
           continue;
         }
         throw new HostError('AI_UNAVAILABLE', `模型接口返回 ${response.status}`);
@@ -175,9 +190,9 @@ export class OpenAICompatibleHost implements HostAdapter {
       try {
         rawText = await response.text();
       } catch (error) {
-        const isAbort = Boolean(request.signal?.aborted) || (error instanceof Error && error.name === 'AbortError');
+        const isAbort = Boolean(options.signal?.aborted) || (error instanceof Error && error.name === 'AbortError');
         if (isAbort || !tryConsumeRetry(attempt)) throw error;
-        await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, request.signal);
+        await sleepWithAbort(RETRY_DELAYS_MS[attempt]!, options.signal);
         continue;
       }
       try {
@@ -190,15 +205,108 @@ export class OpenAICompatibleHost implements HostAdapter {
     if (!payload) throw new HostError('AI_UNAVAILABLE', '模型接口无响应');
     const content = payload.choices?.[0]?.message?.content;
     if (!content) throw new HostError('AI_INVALID_OUTPUT', '模型没有返回结构化内容');
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(stripCodeFence(content));
+      return JSON.parse(stripCodeFence(content));
     } catch {
       throw new HostError('AI_INVALID_OUTPUT', '模型返回的不是 JSON');
     }
+  }
+
+  async understand(request: UnderstandRequest): Promise<QuestionUnderstanding> {
+    const userPayload = {
+      question: request.question,
+      story: request.story,
+      ...(request.truth ? { storyTruth: request.truth } : {}),
+      ...(request.reviewMode ? { reviewMode: true } : {}),
+      factOptions: request.factOptions.map(({ factId, type, statement }) => ({ factId, type, statement })),
+      publicHistory: request.history,
+    };
+    const parsed = await this.requestJsonCompletion(
+      [
+        {
+          role: 'system',
+          content: [
+            '你是严守保密底线的海龟汤裁决器，严禁输出自由文本或剧透真相，只输出严格 JSON。',
+            '字段：directAnswer("yes"|"no"|"both"|"irrelevant"|"unknown"|"split"|"premise"), subQuestions string[], candidateFactIds string[], polarity("affirmative"|"negative"|"unclear"), compound boolean, falsePremise boolean, premises string[], uncertainty number(0..1)。',
+            '裁决规则：',
+            '1. directAnswer 必须依据 storyTruth、story.noodle 与 publicHistory 给出最准确的是非枚举，且直接对应玩家问句本身的是/否答案（系统不会对 directAnswer 再做极性翻转）。',
+            '2. 单一明确的是非问句（即使涉及多个事实或使用同义词，如“他们是不是吃了亲人的骨灰？”“床上那位真是我室友吗？”“四个朋友都是人吗？”“这个故事里有灵异现象吗？”）不是复合问题，compound 必须为 false，必须直接判 yes/no/both/irrelevant，严禁返回 split！',
+            '3. 只有玩家在同一句话里塞入 2 个以上彼此独立且需要分别回答（尤其答案可能冲突）的问题时，才返回 split（compound: true）。',
+            '4. 只有提问明确包含与 storyTruth 直接矛盾的错误前提（如没人中毒却问“是谁下毒”）时，才返回 premise（falsePremise: true）；切勿将合理的猜想提问判为 premise。',
+            '5. 若 storyTruth 明显可以推出肯定或否定结论（例如未涉及超自然即 no，明确写了自杀即 yes），直接回答 yes 或 no；与真相主线无关的细节回答 irrelevant；确属 storyTruth 未设定且无法推断的才回答 unknown。',
+            '6. 当 reviewMode 为 true 时，正在复核玩家质疑的回答，请从头仔细核对 storyTruth、story.noodle 与原问题，不要盲从旧结论。',
+            '7. candidateFactIds 仅从给定 factOptions 中选择与本题最相关的事实 ID（可 0 到多个，用于进度里程碑统计），严禁编造 factId。',
+            '8. 严禁泄露真相、不要增加未设定事实、不要输出多余字段。简洁思考并直接输出严格 JSON。',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: JSON.stringify(userPayload),
+        },
+      ],
+      request,
+    );
     const validated = understandingSchema.safeParse(parsed);
     if (!validated.success) throw new HostError('AI_INVALID_OUTPUT', '模型理解结果不符合契约');
     return validated.data;
+  }
+
+  async evaluateSubmissions(request: EvaluateSubmissionsRequest): Promise<Record<string, SemanticEvaluation>> {
+    if (!request.submissions.length) return {};
+    const parsed = await this.requestJsonCompletion(
+      [
+        {
+          role: 'system',
+          content: [
+            '你是海龟汤评分裁判，只输出严格 JSON，不要输出额外解释或 Markdown。',
+            '返回格式：{ "evaluations": [{ "playerId": string, "matchedIds": string[], "feedback": string }] }。',
+            '评分规则：',
+            '1. 对每一位玩家，依据 story.noodle、story.answer 和 rubric（id/kind/label/keys），按语义理解判断玩家提交内容是否准确还原了对应要点。',
+            '2. 同义改写或等价表述（如“船只失事”等价于“海难”，“误食同伴的肉”等价于“人肉”）应算命中。',
+            '3. 否定、否认、质疑或相反事实（如“没有遭遇海难”“并未吃过人肉”“不是自杀”）绝不能算命中！',
+            '4. 只复述汤面表面信息而未还原真相的要点不算命中。',
+            '5. matchedIds 只能从给定 rubric[].id 中选取，无命中则为空数组。',
+            '6. feedback 用不超过 40 字的一句话客观简洁点评还原得失。',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            story: request.story,
+            rubric: request.rubric.map(({ id, kind, core, reverse, weight, label, keys }) => ({ id, kind, core, reverse, weight, label, keys })),
+            submissions: request.submissions.map(({ playerId, draft }) => ({
+              playerId,
+              answer: {
+                event: draft.event,
+                people: draft.people,
+                motive: draft.motive,
+                twist: draft.twist,
+              },
+            })),
+          }),
+        },
+      ],
+      {
+        signal: request.signal,
+        consumeRetryBudget: request.consumeRetryBudget,
+        maxTokens: Math.max(this.config.maxTokens, 1000),
+      },
+    );
+    const validated = evaluationResponseSchema.safeParse(parsed);
+    if (!validated.success) throw new HostError('AI_INVALID_OUTPUT', '模型评分结果不符合契约');
+    const allowedPlayerIds = new Set(request.submissions.map((item) => item.playerId));
+    const allowedRubricIds = new Set(request.rubric.map((item) => item.id));
+    const result: Record<string, SemanticEvaluation> = {};
+    for (const entry of validated.data.evaluations) {
+      if (!allowedPlayerIds.has(entry.playerId)) continue;
+      const matchedIds = [...new Set(entry.matchedIds.filter((id) => allowedRubricIds.has(id)))];
+      const feedback = entry.feedback?.trim().slice(0, 80);
+      result[entry.playerId] = {
+        matchedIds,
+        ...(feedback ? { feedback } : {}),
+      };
+    }
+    return result;
   }
 }
 
@@ -217,12 +325,30 @@ export class HostScheduler {
     private readonly timeoutMs = 12_000,
   ) {}
 
-  private async acquire(): Promise<void> {
+  private async acquire(deadlineAt?: number): Promise<void> {
     if (this.active < this.maxConcurrent) {
       this.active += 1;
       return;
     }
-    await new Promise<void>((resolve) => this.waiters.push(resolve));
+    if (deadlineAt !== undefined && deadlineAt <= Date.now()) {
+      throw new HostError('AI_TIMEOUT', '主持人响应超时');
+    }
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiter = () => {
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      if (deadlineAt !== undefined) {
+        const remaining = Math.max(0, deadlineAt - Date.now());
+        timer = setTimeout(() => {
+          const index = this.waiters.indexOf(waiter);
+          if (index >= 0) this.waiters.splice(index, 1);
+          reject(new HostError('AI_TIMEOUT', '主持人响应超时'));
+        }, remaining);
+      }
+      this.waiters.push(waiter);
+    });
     this.active += 1;
   }
 
@@ -231,21 +357,33 @@ export class HostScheduler {
     this.waiters.shift()?.();
   }
 
-  async understand(request: UnderstandRequest): Promise<QuestionUnderstanding> {
+  private async runWithBudget<T>(
+    timeoutMs: number,
+    execute: (context: { signal: AbortSignal; consumeRetryBudget: () => boolean }) => Promise<T>,
+  ): Promise<T> {
     if (this.closed) throw new HostError('AI_UNAVAILABLE', '主持人正在关闭');
     if (this.used >= this.totalRequests) throw new HostError('AI_BUDGET_EXCEEDED', '主持人请求预算已用完');
-    this.used += 1;
-    await this.acquire();
+    const deadlineAt = Date.now() + timeoutMs;
+    await this.acquire(deadlineAt);
     if (this.closed) {
       this.release();
       throw new HostError('AI_UNAVAILABLE', '主持人正在关闭');
     }
+    if (this.used >= this.totalRequests) {
+      this.release();
+      throw new HostError('AI_BUDGET_EXCEEDED', '主持人请求预算已用完');
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      this.release();
+      throw new HostError('AI_TIMEOUT', '主持人响应超时');
+    }
+    this.used += 1;
     const controller = new AbortController();
     this.controllers.add(controller);
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
     try {
-      return await this.adapter.understand({
-        ...request,
+      return await execute({
         signal: controller.signal,
         consumeRetryBudget: () => {
           if (this.closed || this.used >= this.totalRequests) return false;
@@ -264,8 +402,24 @@ export class HostScheduler {
     }
   }
 
+  async understand(request: UnderstandRequest): Promise<QuestionUnderstanding> {
+    return this.runWithBudget(this.timeoutMs, (context) =>
+      this.adapter.understand({ ...request, ...context }),
+    );
+  }
+
+  async evaluateSubmissions(request: EvaluateSubmissionsRequest): Promise<Record<string, SemanticEvaluation> | null> {
+    const fn = this.adapter.evaluateSubmissions;
+    if (!fn) return null;
+    const timeoutMs = Math.min(this.timeoutMs, 8_000);
+    return this.runWithBudget(timeoutMs, (context) =>
+      fn.call(this.adapter, { ...request, ...context }),
+    );
+  }
+
   close(): void {
     this.closed = true;
+    while (this.waiters.length) this.waiters.shift()?.();
     for (const controller of this.controllers) controller.abort();
   }
 

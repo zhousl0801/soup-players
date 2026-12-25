@@ -1,7 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RoomSnapshot } from '../../shared/contracts';
 import { useCommands } from '../command-context';
-import { MemberAvatar } from './Claude';
 
 const CANONICAL_DIFFICULTIES = ['新手', '进阶', '困难'] as const;
 
@@ -19,12 +18,35 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
   const [query, setQuery] = useState('');
   const [difficulty, setDifficulty] = useState<string>('全部');
   const [theme, setTheme] = useState<string>('全部');
+  const [confirmDissolve, setConfirmDissolve] = useState(false);
+  const [recommendNotice, setRecommendNotice] = useState<string | null>(null);
+  const confirmRef = useRef<HTMLElement>(null);
+  const listTopRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const recommendTimerRef = useRef<number | null>(null);
   const me = snapshot.players.find((player) => player.id === snapshot.meId);
+
+  useEffect(() => {
+    if (confirmDissolve) {
+      confirmRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [confirmDissolve]);
+
+  useEffect(() => {
+    if (!me?.isHost && confirmDissolve) {
+      setConfirmDissolve(false);
+    }
+  }, [me?.isHost, confirmDissolve]);
+
+  useEffect(() => {
+    return () => {
+      if (recommendTimerRef.current) window.clearTimeout(recommendTimerRef.current);
+    };
+  }, []);
   const online = snapshot.players.filter((player) => player.online);
   const canStart = online.length >= 2;
   const myCandidate = snapshot.candidates.find((candidate) => candidate.nominatorIds.includes(me?.id ?? ''));
   const myVote = me ? snapshot.votes[me.id] : undefined;
-  const hasScores = Object.values(snapshot.roomScores).some((score) => score > 0);
 
   const storyOrder = useMemo(
     () => new Map(snapshot.stories.map((story, index) => [story.storyId, index])),
@@ -129,6 +151,29 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
     if (!exists) setTheme('全部');
   }
 
+  function clearRecommendNotice(): void {
+    if (recommendTimerRef.current) {
+      window.clearTimeout(recommendTimerRef.current);
+      recommendTimerRef.current = null;
+    }
+    setRecommendNotice(null);
+  }
+
+  async function toggleRecommend(storyId: string, title: string, currentlyNominated: boolean): Promise<void> {
+    const ok = await run('lobby:nominate', { storyId: currentlyNominated ? null : storyId });
+    if (!ok) return;
+    if (currentlyNominated) {
+      clearRecommendNotice();
+      return;
+    }
+    setRecommendNotice(`已推荐《${title}》，已置顶显示`);
+    if (recommendTimerRef.current) window.clearTimeout(recommendTimerRef.current);
+    recommendTimerRef.current = window.setTimeout(() => {
+      setRecommendNotice(null);
+      recommendTimerRef.current = null;
+    }, 3000);
+  }
+
   if (!me) return null;
 
   return (
@@ -207,12 +252,26 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
             <div className="topic-search">
               <SearchIcon />
               <input
+                ref={searchInputRef}
                 type="search"
                 aria-label="搜索话题"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="搜索标题、分类或摘要…"
               />
+              {query && (
+                <button
+                  type="button"
+                  className="topic-search-clear"
+                  aria-label="清除搜索"
+                  onClick={() => {
+                    setQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  ×
+                </button>
+              )}
             </div>
 
             <div className="topic-filter-bar">
@@ -235,7 +294,7 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
               </div>
 
               {themeOptions.length > 1 && (
-                <div className="topic-filter-row" role="group" aria-label="按分类筛选">
+                <div className="topic-filter-row is-secondary" role="group" aria-label="按分类筛选">
                   <span className="topic-filter-label">分类</span>
                   <div className="topic-filter-pills">
                     {themeOptions.map((option) => (
@@ -257,7 +316,7 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
           </section>
         )}
 
-        <div className="topic-grid">
+        <div ref={listTopRef} className="topic-grid">
           {visibleStories.length === 0 && (
             <div className="topic-empty">
               <p className="empty-state">
@@ -302,6 +361,7 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
                   </div>
                   <div className="topic-card-meta-row">
                     <span className="topic-meta">{story.difficulty} · {story.theme}</span>
+                    {snapshot.playedStoryIds.includes(story.storyId) && <span className="topic-played-badge">已玩过</span>}
                     {isTopVoted && <span className="topic-lead-badge">领先</span>}
                   </div>
                   <p className="topic-summary">{story.noodle}</p>
@@ -314,7 +374,7 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
                         type="button"
                         className={`btn btn-sm ${nominated ? 'selected-soft' : 'ghost'}`}
                         disabled={busy}
-                        onClick={() => void run('lobby:nominate', { storyId: nominated ? null : story.storyId })}
+                        onClick={() => void toggleRecommend(story.storyId, story.title, nominated)}
                       >
                         {nominated ? '已推荐' : '推荐'}
                       </button>
@@ -348,23 +408,57 @@ export function Lobby({ snapshot }: { snapshot: RoomSnapshot }) {
           })}
         </div>
 
-        {hasScores && (
-          <details className="disclosure-card lobby-scores">
-            <summary>房间累计积分</summary>
-            <div className="disclosure-content">
-              {snapshot.players.map((player) => (
-                <div className="standing-row" key={player.id}>
-                  <span className="standing-player">
-                    <MemberAvatar name={player.nickname} color={player.color} online={player.online} size="sm" />
-                    <span>{player.nickname}</span>
-                  </span>
-                  <strong>{snapshot.roomScores[player.id] ?? 0} 分</strong>
+        {me.isHost && (
+          <div className="lobby-footer-actions">
+            {!confirmDissolve && (
+              <button
+                type="button"
+                className="btn btn-sm danger ghost"
+                disabled={busy}
+                onClick={() => setConfirmDissolve(true)}
+              >
+                解散房间
+              </button>
+            )}
+            {confirmDissolve && (
+              <section ref={confirmRef} className="danger-confirm" role="alert">
+                <div>
+                  <strong>确定解散房间？</strong>
+                  <p>所有成员将无法继续，本房间累计积分会被清空且无法撤销。</p>
                 </div>
-              ))}
-            </div>
-          </details>
+                <div className="danger-confirm-actions">
+                  <button type="button" className="btn btn-sm" onClick={() => setConfirmDissolve(false)}>取消</button>
+                  <button type="button" className="btn btn-sm danger-solid" disabled={busy} onClick={() => void run('room:dissolve')}>确认解散并清空积分</button>
+                </div>
+              </section>
+            )}
+          </div>
         )}
       </div>
+
+      {recommendNotice && (
+        <div className="lobby-notice" role="status" aria-live="polite">
+          <span>{recommendNotice}</span>
+          <button
+            type="button"
+            className="lobby-notice-action"
+            onClick={() => {
+              listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              clearRecommendNotice();
+            }}
+          >
+            回到顶部
+          </button>
+          <button
+            type="button"
+            className="lobby-notice-close"
+            aria-label="关闭推荐提示"
+            onClick={clearRecommendNotice}
+          >
+            ×
+          </button>
+        </div>
+      )}
     </main>
   );
 }

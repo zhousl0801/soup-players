@@ -80,6 +80,12 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     for (const meta of hardMysteryMetas) expect(meta).toContain('困难 · 悬疑');
     await host.getByRole('group', { name: '按难度筛选' }).getByRole('button', { name: /全部/ }).click();
 
+    const searchInput = host.getByLabel('搜索话题');
+    await searchInput.fill('外婆');
+    await host.getByRole('button', { name: '清除搜索' }).click();
+    await expect(searchInput).toHaveValue('');
+    await expect(searchInput).toBeFocused();
+
     await topicCard(host, '外婆的苹果').getByRole('button', { name: '推荐', exact: true }).click();
     await topicCard(guest, '外婆的苹果').getByRole('button', { name: '推荐', exact: true }).click();
     await expect(host.locator('.topic-card').first()).toContainText('外婆的苹果');
@@ -107,21 +113,25 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await titleToggle.click();
     await expect(host.locator('.case-pinned')).toContainText('男子走进一家餐厅');
 
-    // Submission drawer keyboard focus trap, single input, no draft/skip buttons, in-memory persistence & Escape close
+    // Submission drawer keyboard focus trap, single input, no draft/skip buttons, local draft persistence across reload & Escape close
     const submissionTrigger = host.getByRole('button', { name: /提交答案/ });
     await submissionTrigger.focus();
     await host.keyboard.press('Enter');
-    await expect(host.getByRole('button', { name: '关闭', exact: true })).toBeFocused();
+    await expect(host.getByRole('button', { name: '关闭提交答案' })).toBeFocused();
     await expect(host.locator('.submission-drawer')).not.toContainText('暂存草稿');
     await expect(host.locator('.submission-drawer').getByRole('button', { name: '跳过', exact: true })).toHaveCount(0);
     await expect(host.locator('.submission-drawer textarea')).toHaveCount(1);
     await host.keyboard.press('Shift+Tab');
     await expect(host.getByRole('textbox', { name: '你的推理答案' })).toBeFocused();
-    await host.getByRole('textbox', { name: '你的推理答案' }).fill('临时内存草稿');
+    await host.getByRole('textbox', { name: '你的推理答案' }).fill('临时本地草稿');
     await host.keyboard.press('Escape');
     await expect(submissionTrigger).toBeFocused();
     await submissionTrigger.click();
-    await expect(host.getByRole('textbox', { name: '你的推理答案' })).toHaveValue('临时内存草稿');
+    await expect(host.getByRole('textbox', { name: '你的推理答案' })).toHaveValue('临时本地草稿');
+    await host.reload();
+    await expect(host.locator('.case-pinned')).toBeVisible();
+    await host.getByRole('button', { name: /提交答案/ }).click();
+    await expect(host.getByRole('textbox', { name: '你的推理答案' })).toHaveValue('临时本地草稿');
     await host.keyboard.press('Escape');
 
     // Default send mode is question; user messages display colored Claude avatars & host replies are black
@@ -149,19 +159,21 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await expect(host.locator('.msg-hint-card .claude-mark path')).toHaveAttribute('fill', '#1F1E1D');
     await expect(host.locator('.msg-hint-card')).not.toContainText('汤面');
 
-    // Challenge does not overwrite original answer; collecting a clue shows clue notify dot
+    // Challenge does not overwrite original answer; marking a fact shows original question, disables duplicate button, and does not light own clue dot
     await host.getByRole('button', { name: '复核', exact: true }).click();
     await expect(host.locator('.chat-stream')).toContainText('复核完成，原回答不变。');
     await host.getByRole('button', { name: '记为线索' }).click();
-    await expect(host.getByTestId('clue-notify-dot')).toBeVisible();
+    await expect(host.getByRole('button', { name: '已记为线索' })).toBeDisabled();
+    await expect(host.getByTestId('clue-notify-dot')).toHaveCount(0);
     await expect(host.getByTestId('submit-notify-dot')).toHaveCount(0);
+    await expect(guest.getByTestId('clue-notify-dot')).toBeVisible();
     const clueTrigger = host.getByRole('button', { name: /线索 1/ });
     await clueTrigger.focus();
     await host.keyboard.press('Enter');
-    await expect(host.getByTestId('clue-notify-dot')).toHaveCount(0);
-    await expect(host.locator('.clue-drawer')).toContainText('#Q1 · 是。');
+    await expect(host.locator('.clue-drawer')).toContainText('#Q1 多年前有海难吗？ → 是。');
     await expect(host.locator('.clue-drawer .clue-item').first()).toContainText('浏览器房主');
     await expect(host.locator('.clue-drawer .clue-item .member-avatar').first()).toBeVisible();
+    await expect(host.locator('.clue-drawer .clue-source-btn').first()).toContainText('#Q1');
     await expect(host.locator('.clue-drawer select')).toHaveCount(0);
     await expect(host.getByRole('group', { name: '线索分类' }).locator('button')).toHaveCount(6);
     await expect(host.getByRole('button', { name: '关闭线索' })).toBeFocused();
@@ -171,8 +183,34 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await expect(host.locator('.clue-drawer')).toHaveCount(0);
     await expect(clueTrigger).toBeFocused();
 
+    // Own answered question hides "同问" button
+    const hostQuestion = host.locator('.msg-user-row').filter({ hasText: '多年前有海难吗？' });
+    await expect(hostQuestion.getByRole('button', { name: /同问/ })).toHaveCount(0);
+
+    // Leave confirmation in game & home resume bar for guest
+    await guest.getByRole('button', { name: '离开', exact: true }).click();
+    await expect(guest.getByRole('dialog', { name: '确定离开会话？' })).toBeVisible();
+    await expect(guest.getByRole('dialog', { name: '确定离开会话？' })).toContainText('离开后可从首页快速返回当前会话');
+    await guest.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(guest.locator('.case-pinned')).toBeVisible();
+    await guest.getByRole('button', { name: '离开', exact: true }).click();
+    await guest.getByRole('button', { name: '确认离开' }).click();
+    await expect(guest.locator('.home-resume-bar')).toBeVisible();
+    await guest.getByRole('button', { name: '返回会话' }).click();
+    await expect(guest.locator('.case-pinned')).toBeVisible();
+
+    // Host leave confirm dialog explains host transfer
+    await host.getByRole('button', { name: '离开', exact: true }).click();
+    await expect(host.getByRole('dialog', { name: '确定离开会话？' })).toContainText('房主将移交其他在线成员');
+    await host.getByRole('button', { name: '取消', exact: true }).click();
+
     // Mobile drawer keyboard focus trap & clue hypothesis triggers submit notify dot on host
     await guest.setViewportSize({ width: 390, height: 844 });
+    const mobileSameButton = guest.getByRole('button', { name: /^同问/ });
+    const mobileSameBox = await mobileSameButton.boundingBox();
+    expect(mobileSameBox).not.toBeNull();
+    expect(mobileSameBox!.width).toBeGreaterThanOrEqual(32);
+    expect(mobileSameBox!.height).toBeGreaterThanOrEqual(32);
     const mobileMenuTrigger = guest.getByRole('button', { name: '打开侧栏' });
     await mobileMenuTrigger.focus();
     await guest.keyboard.press('Enter');
@@ -200,6 +238,8 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     // Host receives both clue dot (2nd clue) and submit notify dot (clues organized)
     await expect(host.getByTestId('clue-notify-dot')).toBeVisible();
     await expect(host.getByTestId('submit-notify-dot')).toBeVisible();
+    await expect(host.getByTestId('submit-notify-dot')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    await expect(host.getByTestId('submit-notify-dot')).toHaveCSS('border-top-color', 'rgb(91, 43, 32)');
     await expect(submissionTrigger).toHaveAttribute('title', '线索已整理，可准备提交答案');
 
     // Private single-input submission with double confirm & multi-submit precision score
@@ -215,6 +255,10 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await host.locator('.submission-drawer').getByRole('button', { name: '提交答案', exact: true }).click();
     await host.locator('.submit-confirm').getByRole('button', { name: '确认提交', exact: true }).click();
     await expect(host.locator('.submission-progress')).toContainText('已提交 · 1 次');
+    const draftClearedAfterSubmit = await host.evaluate(() => (
+      Object.keys(localStorage).filter((key) => key.startsWith('soup:draft:'))
+    ));
+    expect(draftClearedAfterSubmit).toEqual([]);
     await expect(host.getByRole('textbox', { name: '你的推理答案' })).toBeEnabled();
     await expect(host.locator('.submission-drawer').getByRole('button', { name: '重新提交', exact: true })).toBeVisible();
 
@@ -248,13 +292,20 @@ test('双客户端完整对局、Claude 客户端界面、头像颜色、分类�
     await details.nth(0).locator('summary').click();
     await expect(details.nth(0)).toContainText('多年前的海难中');
     await details.nth(1).locator('summary').click();
-    await expect(details.nth(1)).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
-    await expect(details.nth(1)).toContainText('内容 100 分 · 提交 2 次 · 精准分 90');
-    await expect(details.nth(1)).toContainText('90 分');
-    await expect(details.nth(1).locator('.rubric-items').first()).toContainText('核心因果 · 权重 35');
-    await expect(details.nth(1).locator('.rubric-items').first()).toContainText('核心反转 · 权重 20');
-    await expect(details.nth(1).locator('.rubric-items').first()).toContainText('事实要点 · 权重 15');
-    await expect(details.nth(1).locator('.rubric-items').first()).not.toContainText(/\b[FCR]\d\b/);
+    const scoreCards = details.nth(1).locator('.score-row-card');
+    await expect(scoreCards).toHaveCount(2);
+    await expect(scoreCards.nth(0)).toContainText('#1');
+    await expect(scoreCards.nth(0)).toContainText('浏览器房主');
+    await expect(scoreCards.nth(0)).toContainText('内容 100 分 · 提交 1 次 · 精准分 100');
+    await expect(scoreCards.nth(1)).toContainText('#2');
+    await expect(scoreCards.nth(1)).toContainText('浏览器访客');
+    await expect(scoreCards.nth(1)).toContainText('内容 100 分 · 提交 2 次 · 精准分 90');
+    await expect(scoreCards.nth(1)).toContainText('90 分');
+    const firstRubricText = await scoreCards.nth(0).locator('.rubric-items').innerText();
+    expect(firstRubricText).toMatch(/(?:事实要点|关键因果|核心因果|核心反转)[^·\n]*·\s*权重 35/);
+    expect(firstRubricText).toMatch(/(?:事实要点|关键因果|核心因果|核心反转)[^·\n]*·\s*权重 20/);
+    expect(firstRubricText).toMatch(/(?:事实要点|关键因果|核心因果|核心反转)[^·\n]*·\s*权重 15/);
+    expect(firstRubricText).not.toMatch(/\b[FCR]\d\b/);
     await details.nth(2).locator('summary').click();
     await expect(details.nth(2)).toContainText('1 分（本轮 +1）');
 
@@ -431,6 +482,7 @@ test('口令失效后从带 ?room= 且保留 token 的页面重新输入口令�
       }));
     }, roomCode);
     await guest.reload();
+    expect(new URL(guest.url()).searchParams.get('room')).toBe(roomCode);
     await fillAccess(guest, '回退访客');
     await guest.getByRole('button', { name: '加入会话', exact: true }).last().click();
     await expect(guest.locator('.sidebar-members')).toContainText('成员 2/8');
@@ -460,12 +512,12 @@ test('口令失效后从带 ?room= 且保留 token 的页面重新输入口令�
       // Host and third submit, reveal, play again, and start the EXACT SAME story while guest is offline
       await host.getByRole('button', { name: '提交答案' }).click();
       await host.getByLabel('你的推理答案').fill('海难同伴人肉味道不同愧疚');
-      await host.locator('.submission-drawer').getByRole('button', { name: '提交答案' }).click();
+      await host.locator('.submission-drawer').getByRole('button', { name: '提交答案', exact: true }).click();
       await host.getByRole('button', { name: '确认提交' }).click();
 
       await third.getByRole('button', { name: '提交答案' }).click();
       await third.getByLabel('你的推理答案').fill('海难同伴');
-      await third.locator('.submission-drawer').getByRole('button', { name: '提交答案' }).click();
+      await third.locator('.submission-drawer').getByRole('button', { name: '提交答案', exact: true }).click();
       await third.getByRole('button', { name: '确认提交' }).click();
 
       const revealBtn = host.getByRole('button', { name: '揭晓真相' });
@@ -473,6 +525,12 @@ test('口令失效后从带 ?room= 且保留 token 的页面重新输入口令�
       await revealBtn.click();
       await expect(host.getByRole('heading', { name: '真相揭晓' })).toBeVisible();
       await host.getByRole('button', { name: '再来一局' }).click();
+      await expect(host.locator('.sidebar-score-heading')).toHaveText('房间积分');
+      await expect(host.locator('.sidebar-member-score')).toHaveCount(3);
+      await expect(seaTopic.locator('.topic-played-badge')).toHaveText('已玩过');
+      await host.reload();
+      await expect(seaTopic.locator('.topic-played-badge')).toHaveText('已玩过');
+      await expect(host.locator('.sidebar-member-score')).toHaveCount(3);
       await seaTopic.getByRole('button', { name: '开始', exact: true }).click();
       await expect(host.locator('.case-pinned')).toContainText('男子走进一家餐厅');
 
@@ -486,6 +544,39 @@ test('口令失效后从带 ?room= 且保留 token 的页面重新输入口令�
     }
 
     expect(errors).toEqual([]);
+  } finally {
+    await hostContext.close();
+    await guestContext.close();
+  }
+});
+
+test('掉线成员在房间解散后重连，清理失效房间参数和恢复令牌', async ({ browser }) => {
+  const hostContext = await browser.newContext();
+  const guestContext = await browser.newContext();
+  const host = await hostContext.newPage();
+  const guest = await guestContext.newPage();
+  try {
+    await host.goto('/');
+    await fillAccess(host, '解散房主');
+    await host.getByRole('button', { name: '开始会话' }).click();
+    await expect(host.locator('.sidebar-members')).toContainText('成员 1/8');
+    const roomCode = new URL(host.url()).searchParams.get('room')!;
+
+    await guest.goto(host.url());
+    await fillAccess(guest, '断线访客');
+    await guest.getByRole('button', { name: '加入会话', exact: true }).last().click();
+    await expect(host.locator('.sidebar-members')).toContainText('成员 2/8');
+    await guestContext.setOffline(true);
+
+    await host.getByRole('button', { name: '解散房间', exact: true }).click();
+    await host.getByRole('button', { name: '确认解散并清空积分' }).click();
+    await guestContext.setOffline(false);
+
+    await expect(guest.locator('.home-greeting')).toBeVisible();
+    await expect.poll(() => new URL(guest.url()).searchParams.has('room')).toBe(false);
+    expect(await guest.evaluate((code) => localStorage.getItem(`soup:session:${code}`), roomCode)).toBeNull();
+    await guest.reload();
+    await expect(guest.getByRole('tab', { name: '新建会话' })).toHaveAttribute('aria-selected', 'true');
   } finally {
     await hostContext.close();
     await guestContext.close();

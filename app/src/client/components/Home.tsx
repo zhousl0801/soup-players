@@ -3,6 +3,27 @@ import { clearSession, commandId, CommandError, joinRoom, loadSession, socket } 
 import type { ColorId, JoinResult, RoomSnapshot } from '../../shared/contracts';
 import { ClaudeMark } from './Claude';
 
+const LAST_ROOM_KEY = 'soup:last-room';
+const STALE_SESSION_CODES = new Set(['INVALID_SESSION', 'ROOM_NOT_FOUND', 'ROOM_DISSOLVED']);
+
+function readActiveLastRoom(): string | null {
+  try {
+    const code = localStorage.getItem(LAST_ROOM_KEY)?.trim().toUpperCase();
+    if (!code) return null;
+    return loadSession(code) ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearLastRoom(): void {
+  try {
+    localStorage.removeItem(LAST_ROOM_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 interface AccessState {
   required: boolean;
   authorized: boolean;
@@ -45,6 +66,7 @@ export function Home({
   const initialRoom = new URLSearchParams(location.search).get('room') ?? '';
   const [mode, setMode] = useState<'create' | 'join'>(initialRoom ? 'join' : 'create');
   const [code, setCode] = useState(initialRoom.toUpperCase());
+  const [lastRoomCode, setLastRoomCode] = useState<string | null>(() => readActiveLastRoom());
   const [accessStatus, setAccessStatus] = useState<AccessState | null>(null);
   const [accessCode, setAccessCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -55,6 +77,7 @@ export function Home({
     if (resetNonce === 0) return;
     setMode('create');
     setCode('');
+    setLastRoomCode(readActiveLastRoom());
   }, [resetNonce]);
 
   const probeAccess = useCallback((): Promise<AccessState> => {
@@ -161,7 +184,11 @@ export function Home({
         if (snapshotRef.current) return;
       }
       await connectIfNeeded();
-      localStorage.setItem('soup:nickname', nickname);
+      try {
+        localStorage.setItem('soup:nickname', nickname);
+      } catch {
+        // ignore storage errors
+      }
       if (mode === 'create') {
         onJoined(await joinRoom('room:create', { nickname, color: preferredColor, commandId: commandId() }));
       } else {
@@ -171,8 +198,27 @@ export function Home({
             onJoined(await joinRoom('room:resume', { code: normalizedCode, token: existingSession.token, commandId: commandId() }));
             return;
           } catch (error) {
+            const matchesLastRoom = (() => {
+              try {
+                return localStorage.getItem(LAST_ROOM_KEY)?.trim().toUpperCase() === normalizedCode;
+              } catch {
+                return false;
+              }
+            })();
+            if (error instanceof CommandError && (error.code === 'ROOM_NOT_FOUND' || error.code === 'ROOM_DISSOLVED')) {
+              clearSession(normalizedCode);
+              if (matchesLastRoom) {
+                clearLastRoom();
+                if (mountedRef.current) setLastRoomCode(null);
+              }
+              throw error;
+            }
             if (!(error instanceof CommandError && error.code === 'INVALID_SESSION')) throw error;
             clearSession(normalizedCode);
+            if (matchesLastRoom) {
+              clearLastRoom();
+              if (mountedRef.current) setLastRoomCode(null);
+            }
           }
         }
         onJoined(await joinRoom('room:join', { nickname, code: normalizedCode, color: preferredColor, commandId: commandId() }));
@@ -189,6 +235,53 @@ export function Home({
     }
   }
 
+  async function resumeLastRoom(): Promise<void> {
+    if (!lastRoomCode || busy) return;
+    const session = loadSession(lastRoomCode);
+    if (!session) {
+      clearLastRoom();
+      setLastRoomCode(null);
+      return;
+    }
+    manualJoinRef.current = true;
+    setBusy(true);
+    onBusyChange?.(true);
+    try {
+      if (autoResumeRef.current) {
+        await autoResumeRef.current;
+        if (snapshotRef.current) return;
+      }
+      await connectIfNeeded();
+      onJoined(await joinRoom('room:resume', { code: lastRoomCode, token: session.token, commandId: commandId() }));
+    } catch (error) {
+      if (error instanceof CommandError && STALE_SESSION_CODES.has(error.code)) {
+        clearSession(lastRoomCode);
+        clearLastRoom();
+        if (mountedRef.current) setLastRoomCode(null);
+        const url = new URL(location.href);
+        if (url.searchParams.get('room')?.trim().toUpperCase() === lastRoomCode) {
+          url.searchParams.delete('room');
+          history.replaceState({}, '', url);
+        }
+      }
+      if (!snapshotRef.current && socket.connected && !(error instanceof CommandError)) {
+        socket.disconnect();
+      }
+      onError(error instanceof Error ? error.message : '恢复会话失败');
+    } finally {
+      manualJoinRef.current = false;
+      onBusyChange?.(false);
+      if (mountedRef.current) setBusy(false);
+    }
+  }
+
+  const normalizedInputCode = code.trim().toUpperCase();
+  const showResumeBar = Boolean(
+    lastRoomCode
+    && loadSession(lastRoomCode)
+    && !(mode === 'join' && normalizedInputCode && normalizedInputCode !== lastRoomCode),
+  );
+
   return (
     <main className="home-canvas">
       <div className="home-container">
@@ -196,6 +289,35 @@ export function Home({
           <ClaudeMark size={38} />
           <h1>你好，今天聊点什么？</h1>
         </div>
+
+        {showResumeBar && lastRoomCode && (
+          <section className="home-resume-bar" aria-label="返回进行中的会话">
+            <span className="home-resume-text">
+              继续进行中的会话 <code>{lastRoomCode}</code>
+            </span>
+            <div className="home-resume-actions">
+              <button
+                type="button"
+                className="btn btn-sm primary"
+                disabled={busy}
+                onClick={() => void resumeLastRoom()}
+              >
+                返回会话
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm ghost"
+                disabled={busy}
+                onClick={() => {
+                  clearLastRoom();
+                  setLastRoomCode(null);
+                }}
+              >
+                忽略
+              </button>
+            </div>
+          </section>
+        )}
 
         <form className="home-card" onSubmit={(event) => void handleSubmit(event)}>
           <div className="home-fields">

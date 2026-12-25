@@ -59,6 +59,7 @@ export interface RoomInternal {
   submissions: Record<string, SubmissionInternal>;
   result: ResultInternal | null;
   roomScores: Record<string, number>;
+  playedStoryIds: string[];
   seq: number;
   questionSequence: number;
   commandResults: Map<string, unknown>;

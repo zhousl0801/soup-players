@@ -13,6 +13,7 @@ CREATE TABLE rooms (
   locked_story_json TEXT,
   result_json TEXT,
   room_scores_json TEXT NOT NULL,
+  played_story_ids_json TEXT NOT NULL DEFAULT '[]',
   seq INTEGER NOT NULL,
   question_sequence INTEGER NOT NULL,
   valid_answer_count INTEGER NOT NULL DEFAULT 0,
@@ -104,11 +105,16 @@ export class SQLiteRoomRepository implements RoomRepository {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 3000');
     const version = Number(this.db.pragma('user_version', { simple: true }));
-    if (version > 1) throw new Error(`数据库版本 ${version} 高于当前支持版本 1`);
+    if (version > 2) throw new Error(`数据库版本 ${version} 高于当前支持版本 2`);
     if (version === 0) {
       this.db.transaction(() => {
         this.db.exec(initialSchema);
-        this.db.pragma('user_version = 1');
+        this.db.pragma('user_version = 2');
+      })();
+    } else if (version === 1) {
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE rooms ADD COLUMN played_story_ids_json TEXT NOT NULL DEFAULT '[]'");
+        this.db.pragma('user_version = 2');
       })();
     }
     this.initializeSaveTransaction();
@@ -119,9 +125,9 @@ export class SQLiteRoomRepository implements RoomRepository {
   private initializeSaveTransaction(): void {
     this.saveTransaction = this.db.transaction((room: RoomInternal) => {
     this.db.prepare(`
-      INSERT INTO rooms(code,phase,lobby_stage,locked_story_json,result_json,room_scores_json,seq,question_sequence,valid_answer_count,hint_request_json,updated_at,expires_at)
-      VALUES(@code,@phase,@lobbyStage,@lockedStory,@result,@roomScores,@seq,@questionSequence,@validAnswerCount,@hintRequest,@updatedAt,@expiresAt)
-      ON CONFLICT(code) DO UPDATE SET phase=excluded.phase,lobby_stage=excluded.lobby_stage,locked_story_json=excluded.locked_story_json,result_json=excluded.result_json,room_scores_json=excluded.room_scores_json,seq=excluded.seq,question_sequence=excluded.question_sequence,valid_answer_count=excluded.valid_answer_count,hint_request_json=excluded.hint_request_json,updated_at=excluded.updated_at,expires_at=excluded.expires_at
+      INSERT INTO rooms(code,phase,lobby_stage,locked_story_json,result_json,room_scores_json,played_story_ids_json,seq,question_sequence,valid_answer_count,hint_request_json,updated_at,expires_at)
+      VALUES(@code,@phase,@lobbyStage,@lockedStory,@result,@roomScores,@playedStoryIds,@seq,@questionSequence,@validAnswerCount,@hintRequest,@updatedAt,@expiresAt)
+      ON CONFLICT(code) DO UPDATE SET phase=excluded.phase,lobby_stage=excluded.lobby_stage,locked_story_json=excluded.locked_story_json,result_json=excluded.result_json,room_scores_json=excluded.room_scores_json,played_story_ids_json=excluded.played_story_ids_json,seq=excluded.seq,question_sequence=excluded.question_sequence,valid_answer_count=excluded.valid_answer_count,hint_request_json=excluded.hint_request_json,updated_at=excluded.updated_at,expires_at=excluded.expires_at
     `).run({
       code: room.code,
       phase: room.phase,
@@ -131,6 +137,7 @@ export class SQLiteRoomRepository implements RoomRepository {
         : null,
       result: room.result ? JSON.stringify(room.result) : null,
       roomScores: JSON.stringify(room.roomScores),
+      playedStoryIds: JSON.stringify(room.playedStoryIds),
       seq: room.seq,
       questionSequence: room.questionSequence,
       validAnswerCount: room.validAnswerCount,
@@ -244,6 +251,7 @@ export class SQLiteRoomRepository implements RoomRepository {
       })),
       result: row.result_json ? JSON.parse(String(row.result_json)) : null,
       roomScores: JSON.parse(String(row.room_scores_json)),
+      playedStoryIds: JSON.parse(String(row.played_story_ids_json ?? '[]')),
       seq: Number(row.seq),
       questionSequence: Number(row.question_sequence),
       commandResults: new Map(commands.map((command) => [command.dedup_key, (JSON.parse(command.result_json) as { value?: unknown }).value])),
