@@ -49,7 +49,23 @@ const ORIGINAL: ContentSource = {
 };
 
 /** Server-side provenance ledger; never included in public story snapshots. */
+const BILI_CLASSICS: ContentSource = {
+  label: '小冷不冷piggy：典中典一定要试试，亲测好玩（第 2、3、6 题）',
+  url: 'https://www.bilibili.com/opus/686057137914249253',
+  accessedAt: '2026-12-29',
+  rightsStatus: 'internal-play-license-review-pending',
+};
+
 export const CONTENT_SOURCES: Record<string, ContentSource[]> = {
+  'ST-GRAZING': [BILI_CLASSICS],
+  'ST-GREEN-TEETH': [BILI_CLASSICS],
+  'ST-DRY-PASSENGER': [BILI_CLASSICS],
+  'ST-APPLAUSE': [{
+    label: '小冷不冷piggy：亲测好玩，暗黑恐怖海龟汤（第 1 题）',
+    url: 'https://www.bilibili.com/opus/663757281203060736',
+    accessedAt: '2026-12-29',
+    rightsStatus: 'internal-play-license-review-pending',
+  }],
   'ST-COUNT': [HORROR, MADE],
   'ST-PHONE': [HORROR],
   'ST-PAINTING': [DARK],
@@ -120,4 +136,22 @@ export const CONTENT_SOURCES: Record<string, ContentSource[]> = {
   'ST-NIGHT-MEASURE': [ORIGINAL],
   'ST-WEDDING-TAPE': [ORIGINAL],
   'ST-EXTRA-TEETH': [ORIGINAL],
+  'ST-HIGH-BEAMS': [{
+    label: 'Wikipedia：Killer in the backseat（都市传说）',
+    url: 'https://en.wikipedia.org/wiki/Killer_in_the_backseat',
+    accessedAt: '2026-12-29',
+    rightsStatus: 'internal-play-license-review-pending',
+  }],
+  'ST-SHORT-RINGS': [{
+    label: 'Wikipedia：The babysitter and the man upstairs（都市传说）',
+    url: 'https://en.wikipedia.org/wiki/The_babysitter_and_the_man_upstairs',
+    accessedAt: '2026-12-29',
+    rightsStatus: 'internal-play-license-review-pending',
+  }],
+  'ST-DOOR-HOOK': [{
+    label: 'Wikipedia：The Hook（都市传说）',
+    url: 'https://en.wikipedia.org/wiki/The_Hook',
+    accessedAt: '2026-12-29',
+    rightsStatus: 'internal-play-license-review-pending',
+  }],
 };

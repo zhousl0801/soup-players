@@ -611,9 +611,9 @@ test('连续非推进回答不再触发自动提示，独立复核修正不改�
   assert.deepEqual(room.decisions[q4.questionId]?.coveredFactIds, ['ST-SEA.f01', 'ST-SEA.f03']);
 });
 
-test('整库 73 道题二级分类收敛为 9 个清晰分类且不含“汤”字', () => {
+test('整库 80 道题二级分类收敛为 9 个清晰分类且不含“汤”字', () => {
   const allowed = new Set(['恐怖', '悬疑', '灵异', '心理', '现实惊悚', '都市惊悚', '空间', '温情', '搞笑']);
-  assert.equal(STORIES.length, 73);
+  assert.equal(STORIES.length, 80);
   const themes = new Set(STORIES.map((story) => story.theme));
   assert.equal(themes.size, 9);
   for (const theme of themes) {
