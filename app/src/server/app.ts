@@ -269,6 +269,71 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
     timer.unref();
   }
 
+  async function evaluatePreparedReveal(
+    prepared: ReturnType<RoomService['prepareRevealEvaluations']>,
+  ): Promise<Record<string, SemanticEvaluation> | undefined> {
+    if (prepared.submissions.length === 0) return undefined;
+    const key = `reveal:${prepared.code}:${prepared.roundId ?? ''}:${prepared.submissionFingerprint}`;
+    let evalPromise = inflightReveals.get(key);
+    if (!evalPromise) {
+      evalPromise = scheduler.evaluateSubmissions({
+        story: {
+          storyId: prepared.story.storyId,
+          title: prepared.story.title,
+          noodle: prepared.story.noodle,
+          answer: prepared.story.answer,
+        },
+        rubric: prepared.story.rubric.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          core: item.core,
+          reverse: item.reverse,
+          weight: item.weight,
+          keys: [...item.keys],
+          label: rubricItemLabel(prepared.story, item),
+        })),
+        submissions: prepared.submissions,
+      }).then((result) => result ?? undefined).finally(() => inflightReveals.delete(key));
+      inflightReveals.set(key, evalPromise);
+    }
+    return evalPromise;
+  }
+
+  function scheduleRevealVote(code: string, expectedRoundId: string | null): void {
+    const key = `reveal-vote:${code}:${expectedRoundId ?? ''}`;
+    if (inflight.has(key)) return;
+    inflight.add(key);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const work = rooms.revealVoteWork(code, expectedRoundId);
+          let evaluations: Record<string, SemanticEvaluation> | undefined;
+          if (work.submissions.length > 0) {
+            try {
+              evaluations = await evaluatePreparedReveal(work);
+            } catch (error) {
+              const reason = error instanceof HostError ? error.code : 'AI_UNAVAILABLE';
+              console.warn(JSON.stringify({ level: 'warn', message: 'semantic reveal vote evaluation failed, falling back to local scoring', code: reason }));
+              evaluations = undefined;
+            }
+          }
+          await rooms.completeRevealVote(code, evaluations, expectedRoundId);
+          await broadcast(code);
+        } catch (error: unknown) {
+          if (error instanceof DomainError && (STALE_WORK_CODES.has(error.code) || error.code === 'NO_REVEAL_REQUEST')) {
+            return;
+          }
+          console.warn(JSON.stringify({ level: 'warn', message: 'reveal vote completion failed' }));
+          await rooms.completeRevealVote(code, undefined, expectedRoundId).catch(() => undefined);
+          await broadcast(code);
+        } finally {
+          inflight.delete(key);
+        }
+      })();
+    }, 60);
+    timer.unref();
+  }
+
   const limits = new Map<string, number[]>();
   function allow(socket: GameSocket, key: string, limit: number, windowMs = 10_000): void {
     const mapKey = `${socket.id}:${key}`;
@@ -428,10 +493,47 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
       await rooms.cancelHint(socket.data.playerId, payload.commandId);
       await broadcast(socket.data.roomCode);
     });
+    register(socket, 'reveal:request', base, async (payload) => {
+      const deferReveal = host.mode === 'openai-compatible';
+      const outcome = await rooms.requestReveal(socket.data.playerId, payload.commandId, {
+        deferReveal,
+      });
+      await broadcast(outcome.code);
+      if (outcome.approved && deferReveal) {
+        scheduleRevealVote(outcome.code, outcome.roundId);
+      }
+    });
+    register(socket, 'reveal:confirm', base, async (payload) => {
+      const deferReveal = host.mode === 'openai-compatible';
+      const outcome = await rooms.confirmReveal(socket.data.playerId, payload.commandId, {
+        deferReveal,
+      });
+      await broadcast(outcome.code);
+      if (outcome.approved && deferReveal) {
+        scheduleRevealVote(outcome.code, outcome.roundId);
+      }
+    });
+    register(socket, 'reveal:reject', base, async (payload) => {
+      await rooms.rejectReveal(socket.data.playerId, payload.commandId);
+      await broadcast(socket.data.roomCode);
+    });
+    register(socket, 'reveal:cancel', base, async (payload) => {
+      await rooms.cancelReveal(socket.data.playerId, payload.commandId);
+      await broadcast(socket.data.roomCode);
+    });
     register(socket, 'clue:add', base.extend({
       title: z.string().max(140), category: z.string().max(10), kind: z.enum(['fact', 'hypothesis']), sourceQuestionId: z.string().uuid().optional(),
     }), async (payload) => {
       await rooms.addClue(socket.data.playerId, payload.commandId, payload as Parameters<RoomService['addClue']>[2]);
+      await broadcast(socket.data.roomCode);
+    });
+    register(socket, 'clue:pin', base.extend({
+      clueId: z.string().uuid(), pinned: z.boolean(),
+    }), async (payload) => {
+      await rooms.setCluePin(socket.data.playerId, payload.commandId, {
+        clueId: payload.clueId,
+        pinned: payload.pinned,
+      });
       await broadcast(socket.data.roomCode);
     });
     const draft = z.object({ event: z.string().max(4200), people: z.string().max(1200), motive: z.string().max(1200), twist: z.string().max(2200) });
@@ -465,30 +567,7 @@ export async function createApplication(options: { clientMode?: 'static' | 'vite
         };
         if (prepared.submissions.length > 0) {
           try {
-            const key = `reveal:${prepared.code}:${prepared.roundId ?? ''}:${prepared.submissionFingerprint}`;
-            let evalPromise = inflightReveals.get(key);
-            if (!evalPromise) {
-              evalPromise = scheduler.evaluateSubmissions({
-                story: {
-                  storyId: prepared.story.storyId,
-                  title: prepared.story.title,
-                  noodle: prepared.story.noodle,
-                  answer: prepared.story.answer,
-                },
-                rubric: prepared.story.rubric.map((item) => ({
-                  id: item.id,
-                  kind: item.kind,
-                  core: item.core,
-                  reverse: item.reverse,
-                  weight: item.weight,
-                  keys: [...item.keys],
-                  label: rubricItemLabel(prepared.story, item),
-                })),
-                submissions: prepared.submissions,
-              }).then((result) => result ?? undefined).finally(() => inflightReveals.delete(key));
-              inflightReveals.set(key, evalPromise);
-            }
-            evaluations = await evalPromise;
+            evaluations = await evaluatePreparedReveal(prepared);
           } catch (error) {
             const code = error instanceof HostError ? error.code : 'AI_UNAVAILABLE';
             console.warn(JSON.stringify({ level: 'warn', message: 'semantic reveal evaluation failed, falling back to local scoring', code }));

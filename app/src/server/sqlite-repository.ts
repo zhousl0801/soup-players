@@ -18,6 +18,7 @@ CREATE TABLE rooms (
   question_sequence INTEGER NOT NULL,
   valid_answer_count INTEGER NOT NULL DEFAULT 0,
   hint_request_json TEXT,
+  reveal_request_json TEXT,
   updated_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
@@ -70,7 +71,8 @@ CREATE TABLE clues (
   category TEXT NOT NULL,
   title TEXT NOT NULL,
   source_question_id TEXT,
-  creator_id TEXT NOT NULL
+  creator_id TEXT NOT NULL,
+  pinned_by_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE room_commands (
   room_code TEXT NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
@@ -94,6 +96,17 @@ CREATE TABLE guide_state (
 );
 `;
 
+function parsePinnedBy(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(new Set(parsed.filter((item): item is string => typeof item === 'string')));
+  } catch {
+    return [];
+  }
+}
+
 export class SQLiteRoomRepository implements RoomRepository {
   readonly db: Database.Database;
 
@@ -105,16 +118,24 @@ export class SQLiteRoomRepository implements RoomRepository {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 3000');
     const version = Number(this.db.pragma('user_version', { simple: true }));
-    if (version > 2) throw new Error(`数据库版本 ${version} 高于当前支持版本 2`);
+    if (version > 4) throw new Error(`数据库版本 ${version} 高于当前支持版本 4`);
     if (version === 0) {
       this.db.transaction(() => {
         this.db.exec(initialSchema);
-        this.db.pragma('user_version = 2');
+        this.db.pragma('user_version = 4');
       })();
-    } else if (version === 1) {
+    } else if (version < 4) {
       this.db.transaction(() => {
-        this.db.exec("ALTER TABLE rooms ADD COLUMN played_story_ids_json TEXT NOT NULL DEFAULT '[]'");
-        this.db.pragma('user_version = 2');
+        if (version < 2) {
+          this.db.exec("ALTER TABLE rooms ADD COLUMN played_story_ids_json TEXT NOT NULL DEFAULT '[]'");
+        }
+        if (version < 3) {
+          this.db.exec("ALTER TABLE clues ADD COLUMN pinned_by_json TEXT NOT NULL DEFAULT '[]'");
+        }
+        if (version < 4) {
+          this.db.exec('ALTER TABLE rooms ADD COLUMN reveal_request_json TEXT');
+        }
+        this.db.pragma('user_version = 4');
       })();
     }
     this.initializeSaveTransaction();
@@ -125,9 +146,9 @@ export class SQLiteRoomRepository implements RoomRepository {
   private initializeSaveTransaction(): void {
     this.saveTransaction = this.db.transaction((room: RoomInternal) => {
     this.db.prepare(`
-      INSERT INTO rooms(code,phase,lobby_stage,locked_story_json,result_json,room_scores_json,played_story_ids_json,seq,question_sequence,valid_answer_count,hint_request_json,updated_at,expires_at)
-      VALUES(@code,@phase,@lobbyStage,@lockedStory,@result,@roomScores,@playedStoryIds,@seq,@questionSequence,@validAnswerCount,@hintRequest,@updatedAt,@expiresAt)
-      ON CONFLICT(code) DO UPDATE SET phase=excluded.phase,lobby_stage=excluded.lobby_stage,locked_story_json=excluded.locked_story_json,result_json=excluded.result_json,room_scores_json=excluded.room_scores_json,played_story_ids_json=excluded.played_story_ids_json,seq=excluded.seq,question_sequence=excluded.question_sequence,valid_answer_count=excluded.valid_answer_count,hint_request_json=excluded.hint_request_json,updated_at=excluded.updated_at,expires_at=excluded.expires_at
+      INSERT INTO rooms(code,phase,lobby_stage,locked_story_json,result_json,room_scores_json,played_story_ids_json,seq,question_sequence,valid_answer_count,hint_request_json,reveal_request_json,updated_at,expires_at)
+      VALUES(@code,@phase,@lobbyStage,@lockedStory,@result,@roomScores,@playedStoryIds,@seq,@questionSequence,@validAnswerCount,@hintRequest,@revealRequest,@updatedAt,@expiresAt)
+      ON CONFLICT(code) DO UPDATE SET phase=excluded.phase,lobby_stage=excluded.lobby_stage,locked_story_json=excluded.locked_story_json,result_json=excluded.result_json,room_scores_json=excluded.room_scores_json,played_story_ids_json=excluded.played_story_ids_json,seq=excluded.seq,question_sequence=excluded.question_sequence,valid_answer_count=excluded.valid_answer_count,hint_request_json=excluded.hint_request_json,reveal_request_json=excluded.reveal_request_json,updated_at=excluded.updated_at,expires_at=excluded.expires_at
     `).run({
       code: room.code,
       phase: room.phase,
@@ -142,6 +163,7 @@ export class SQLiteRoomRepository implements RoomRepository {
       questionSequence: room.questionSequence,
       validAnswerCount: room.validAnswerCount,
       hintRequest: room.hintRequest ? JSON.stringify(room.hintRequest) : null,
+      revealRequest: room.revealRequest ? JSON.stringify(room.revealRequest) : null,
       updatedAt: room.updatedAt,
       expiresAt: room.expiresAt,
     });
@@ -168,8 +190,19 @@ export class SQLiteRoomRepository implements RoomRepository {
       };
       submissionStatement.run(room.code, playerId, submission.status, JSON.stringify(payload));
     }
-    const clueStatement = this.db.prepare('INSERT INTO clues(room_code,id,kind,category,title,source_question_id,creator_id) VALUES(?,?,?,?,?,?,?)');
-    for (const clue of room.clues) clueStatement.run(room.code, clue.id, clue.kind, clue.category, clue.title, clue.sourceQuestionId ?? null, clue.creatorId);
+    const clueStatement = this.db.prepare('INSERT INTO clues(room_code,id,kind,category,title,source_question_id,creator_id,pinned_by_json) VALUES(?,?,?,?,?,?,?,?)');
+    for (const clue of room.clues) {
+      clueStatement.run(
+        room.code,
+        clue.id,
+        clue.kind,
+        clue.category,
+        clue.title,
+        clue.sourceQuestionId ?? null,
+        clue.creatorId,
+        JSON.stringify(clue.pinnedBy ?? []),
+      );
+    }
     const commandStatement = this.db.prepare('INSERT INTO room_commands(room_code,dedup_key,result_json,created_at) VALUES(?,?,?,?)');
     for (const [key, result] of room.commandResults) commandStatement.run(room.code, key, JSON.stringify({ value: result }), Date.now());
     const decisionStatement = this.db.prepare('INSERT INTO decisions(room_code,question_id,record_json) VALUES(?,?,?)');
@@ -236,6 +269,7 @@ export class SQLiteRoomRepository implements RoomRepository {
         title: String(clue.title),
         sourceQuestionId: clue.source_question_id ? String(clue.source_question_id) : undefined,
         creatorId: String(clue.creator_id),
+        pinnedBy: parsePinnedBy(clue.pinned_by_json),
       })),
       submissions: Object.fromEntries(submissions.map((submission) => {
         const parsed = JSON.parse(submission.draft_json) as Partial<FinalDraft> & {
@@ -281,6 +315,7 @@ export class SQLiteRoomRepository implements RoomRepository {
       }])),
       validAnswerCount: Number(row.valid_answer_count),
       hintRequest: row.hint_request_json ? JSON.parse(String(row.hint_request_json)) : null,
+      revealRequest: row.reveal_request_json ? JSON.parse(String(row.reveal_request_json)) : null,
       updatedAt: Number(row.updated_at),
       expiresAt: Number(row.expires_at),
     };

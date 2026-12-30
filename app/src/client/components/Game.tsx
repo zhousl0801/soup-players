@@ -3,8 +3,11 @@ import {
   HINT_FOCUS_OPTIONS,
   HINT_LEVEL_META,
   HINT_PRECISION_PENALTY,
+  normalizeClueTitle,
+  normalizeFactClueKey,
   type AnswerEvent,
   type ClueCategory,
+  type ClueView,
   type FinalDraft,
   type HintEvent,
   type HintFocus,
@@ -163,6 +166,9 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   const [revealing, setRevealing] = useState(false);
   const [hypothesis, setHypothesis] = useState('');
   const [category, setCategory] = useState<ClueCategory>('其他');
+  const [clueFilter, setClueFilter] = useState<'all' | 'pinned'>('all');
+  const [hypothesisNotice, setHypothesisNotice] = useState<string | null>(null);
+  const hypothesisNoticeTimerRef = useRef<number | null>(null);
   const [hintPanelOpen, setHintPanelOpen] = useState(false);
   const [hintFocus, setHintFocus] = useState<HintFocus>('auto');
   const hintPopoverRef = useRef<HTMLDivElement>(null);
@@ -257,7 +263,30 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     }
   }, [checkNearBottom, clearProgrammaticScroll]);
 
-  useEffect(() => () => clearProgrammaticScroll(), [clearProgrammaticScroll]);
+  const clearHypothesisNotice = useCallback(() => {
+    if (hypothesisNoticeTimerRef.current !== null) {
+      window.clearTimeout(hypothesisNoticeTimerRef.current);
+      hypothesisNoticeTimerRef.current = null;
+    }
+    setHypothesisNotice(null);
+  }, []);
+
+  const showHypothesisNotice = useCallback((message: string) => {
+    clearHypothesisNotice();
+    setHypothesisNotice(message);
+    hypothesisNoticeTimerRef.current = window.setTimeout(() => {
+      hypothesisNoticeTimerRef.current = null;
+      setHypothesisNotice(null);
+    }, 4000);
+  }, [clearHypothesisNotice]);
+
+  useEffect(() => () => {
+    clearProgrammaticScroll();
+    if (hypothesisNoticeTimerRef.current !== null) {
+      window.clearTimeout(hypothesisNoticeTimerRef.current);
+      hypothesisNoticeTimerRef.current = null;
+    }
+  }, [clearProgrammaticScroll]);
 
   useEffect(() => {
     const el = chatScrollRef.current;
@@ -288,8 +317,10 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     setConfirmSubmit(false);
     setHintPanelOpen(false);
     setHintFocus('auto');
+    setClueFilter('all');
+    clearHypothesisNotice();
     setAnswerText(saved ?? combineDraft(snapshot.mySubmission.draft));
-  }, [roundKey, draftStorageKey]);
+  }, [roundKey, draftStorageKey, clearHypothesisNotice]);
 
   useEffect(() => {
     if (snapshot.hintRequest) {
@@ -376,8 +407,39 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     if (near) setUnreadCount(0);
   }, [checkNearBottom, scrollToBottom, tab]);
 
-  const factClues = snapshot.clues.filter((clue) => clue.kind === 'fact');
-  const hypothesisClues = snapshot.clues.filter((clue) => clue.kind === 'hypothesis');
+  const factClues = useMemo(
+    () => snapshot.clues.filter((clue) => clue.kind === 'fact'),
+    [snapshot.clues],
+  );
+  const hypothesisClues = useMemo(
+    () => snapshot.clues.filter((clue) => clue.kind === 'hypothesis'),
+    [snapshot.clues],
+  );
+  const myPinnedCount = useMemo(
+    () => snapshot.clues.filter((clue) => clue.pinnedBy?.includes(snapshot.meId)).length,
+    [snapshot.clues, snapshot.meId],
+  );
+  const visibleFactClues = useMemo(
+    () => (clueFilter === 'pinned'
+      ? factClues.filter((clue) => clue.pinnedBy?.includes(snapshot.meId))
+      : factClues),
+    [clueFilter, factClues, snapshot.meId],
+  );
+  const visibleHypothesisClues = useMemo(
+    () => (clueFilter === 'pinned'
+      ? hypothesisClues.filter((clue) => clue.pinnedBy?.includes(snapshot.meId))
+      : hypothesisClues),
+    [clueFilter, hypothesisClues, snapshot.meId],
+  );
+  const questionTextById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const event of snapshot.timeline) {
+      if (event.type === 'question') {
+        map.set(event.questionId, event.text);
+      }
+    }
+    return map;
+  }, [snapshot.timeline]);
   const effectiveAnswers = useMemo(() => {
     const map = new Map<string, { answerType: AnswerEvent['answerType']; text: string }>();
     for (const event of snapshot.timeline) {
@@ -393,14 +455,31 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
     }
     return map;
   }, [snapshot.timeline]);
-  const markedFactQuestionIds = useMemo(
-    () => new Set(
-      factClues
-        .map((clue) => clue.sourceQuestionId)
-        .filter((id): id is string => Boolean(id)),
-    ),
-    [factClues],
-  );
+  const factClueByQuestionId = useMemo(() => {
+    const map = new Map<string, ClueView>();
+    for (const clue of factClues) {
+      if (clue.sourceQuestionId && !map.has(clue.sourceQuestionId)) {
+        map.set(clue.sourceQuestionId, clue);
+      }
+    }
+    return map;
+  }, [factClues]);
+  const factClueByKey = useMemo(() => {
+    const map = new Map<string, ClueView>();
+    for (const clue of factClues) {
+      const key = normalizeFactClueKey(clue.title);
+      if (key && !map.has(key)) {
+        map.set(key, clue);
+      }
+    }
+    return map;
+  }, [factClues]);
+  const findMatchingFactClue = useCallback((answer: AnswerEvent, effectiveText: string): ClueView | undefined => {
+    const byId = factClueByQuestionId.get(answer.questionId);
+    if (byId) return byId;
+    const key = normalizeFactClueKey(buildFactTitle({ ...answer, text: effectiveText }, questionTextById.get(answer.questionId)));
+    return key ? factClueByKey.get(key) : undefined;
+  }, [factClueByKey, factClueByQuestionId, questionTextById]);
   const otherLockedCount = snapshot.players.filter(
     (player) => player.id !== snapshot.meId && snapshot.submissions[player.id]?.status === 'locked',
   ).length;
@@ -497,7 +576,21 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   const onlineIds = new Set(online.map((player) => player.id));
   const hostOnline = snapshot.players.some((player) => player.isHost && player.online);
   const canTriggerReveal = me.isHost || !hostOnline;
-  const canReveal = online.every((player) => ['locked', 'skip'].includes(snapshot.submissions[player.id]?.status ?? 'draft'));
+  const onlineCount = online.length;
+  const revealRequiredVotes = onlineCount > 0 ? Math.floor(onlineCount / 2) + 1 : 0;
+  const onlineLockedCount = online.filter((player) => snapshot.submissions[player.id]?.status === 'locked').length;
+  const allOnlineResolved = onlineCount > 0 && online.every((player) => ['locked', 'skip'].includes(snapshot.submissions[player.id]?.status ?? 'draft'));
+  const canHostReveal = onlineCount > 0 && (onlineLockedCount >= revealRequiredVotes || allOnlineResolved);
+  const revealRequest = snapshot.revealRequest;
+  const isRevealing = revealRequest?.status === 'revealing';
+  const revealRequester = revealRequest ? snapshot.players.find((player) => player.id === revealRequest.requesterId) : null;
+  const revealRequestConfirmed = revealRequest
+    ? Array.from(new Set([revealRequest.requesterId, ...revealRequest.confirmedIds]))
+    : [];
+  const revealRequestRejected = revealRequest?.rejectedIds ?? [];
+  const revealOnlineConfirmed = revealRequestConfirmed.filter((id) => onlineIds.has(id)).length;
+  const revealOnlineRejected = revealRequestRejected.filter((id) => onlineIds.has(id)).length;
+  const revealVoteRequired = revealRequest?.requiredVotes ?? revealRequiredVotes;
   const hintEvents = snapshot.timeline.filter((event): event is HintEvent => event.type === 'hint');
   const usedHints = hintEvents.length;
   const nextHintLevel = Math.min(3, usedHints + 1) as 1 | 2 | 3;
@@ -526,14 +619,17 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
   }
 
   async function addFact(answer: AnswerEvent): Promise<void> {
-    if (markedFactQuestionIds.has(answer.questionId)) return;
-    const sourceQuestion = snapshot.timeline.find(
-      (event) => event.type === 'question' && event.questionId === answer.questionId,
-    );
+    const matched = findMatchingFactClue(answer, answer.text);
+    if (matched) {
+      if (!matched.pinnedBy?.includes(snapshot.meId)) {
+        await run('clue:pin', { clueId: matched.id, pinned: true });
+      }
+      return;
+    }
     await run('clue:add', {
       kind: 'fact',
       category: '其他',
-      title: buildFactTitle(answer, sourceQuestion?.type === 'question' ? sourceQuestion.text : undefined),
+      title: buildFactTitle(answer, questionTextById.get(answer.questionId)),
       sourceQuestionId: answer.questionId,
     });
   }
@@ -737,8 +833,9 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
             }
 
             if (event.type === 'answer') {
-              const alreadyMarked = markedFactQuestionIds.has(event.questionId);
               const effective = effectiveAnswers.get(event.questionId) ?? { answerType: event.answerType, text: event.text };
+              const matchedFact = findMatchingFactClue(event, effective.text);
+              const isFactPinnedByMe = Boolean(matchedFact?.pinnedBy?.includes(snapshot.meId));
               return (
                 <article className="msg-assistant" key={event.id}>
                   <div className="msg-avatar-col"><ClaudeMark size={22} color="#1F1E1D" label="主理人" /></div>
@@ -755,14 +852,35 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                     <p className="msg-assistant-text">{event.text}</p>
                     <div className="msg-assistant-actions">
                       {['yes', 'no', 'both'].includes(effective.answerType) && (
-                        <button
-                          type="button"
-                          className={`inline-action ${alreadyMarked ? 'is-marked' : ''}`}
-                          disabled={busy || alreadyMarked}
-                          onClick={() => void addFact({ ...event, answerType: effective.answerType, text: effective.text })}
-                        >
-                          {alreadyMarked ? '已记为线索' : '记为线索'}
-                        </button>
+                        matchedFact ? (
+                          isFactPinnedByMe ? (
+                            <button
+                              type="button"
+                              className="inline-action is-marked"
+                              disabled
+                            >
+                              已固定线索
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="inline-action accent"
+                              disabled={busy}
+                              onClick={() => void run('clue:pin', { clueId: matchedFact.id, pinned: true })}
+                            >
+                              固定线索
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            className="inline-action"
+                            disabled={busy}
+                            onClick={() => void addFact({ ...event, answerType: effective.answerType, text: effective.text })}
+                          >
+                            记为线索
+                          </button>
+                        )
                       )}
                       <button
                         type="button"
@@ -927,6 +1045,73 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
           </section>
         )}
 
+        {revealRequest && (
+          <section className="hint-banner reveal-banner" aria-live="polite">
+            {isRevealing ? (
+              <div className="hint-banner-copy">
+                <span className="hint-banner-title">
+                  <span className="hint-generating-dot" aria-hidden="true" />
+                  揭晓投票已通过，正在评分并揭晓真相…
+                </span>
+              </div>
+            ) : (
+              <>
+                <div className="hint-banner-copy">
+                  <span className="hint-banner-title">
+                    {revealRequester?.nickname ?? '成员'} 发起揭晓真相投票
+                    {' · '}
+                    {revealOnlineConfirmed}/{revealVoteRequired} 人同意
+                    {revealOnlineRejected > 0 ? ` · ${revealOnlineRejected} 人反对` : ''}
+                  </span>
+                  <small className="hint-banner-meta">
+                    超过半数在线成员同意后将立即揭晓真相（未提交成员记为缺交）
+                  </small>
+                </div>
+                <div className="hint-banner-actions">
+                  {revealRequest.requesterId !== me.id && (
+                    <>
+                      {revealRequestConfirmed.includes(me.id) ? (
+                        <span className="hint-vote-pill">已同意</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm primary"
+                          disabled={busy || !me.online}
+                          onClick={() => void run('reveal:confirm')}
+                        >
+                          同意揭晓
+                        </button>
+                      )}
+                      {revealRequestRejected.includes(me.id) ? (
+                        <span className="hint-vote-pill muted">已反对</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm ghost"
+                          disabled={busy || !me.online}
+                          onClick={() => void run('reveal:reject')}
+                        >
+                          反对
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {(revealRequest.requesterId === me.id || me.isHost) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm ghost"
+                      disabled={busy}
+                      onClick={() => void run('reveal:cancel')}
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
         <div className="claude-composer">
           {hintPanelOpen && usedHints < 3 && !snapshot.hintRequest && (
             <div ref={hintPopoverRef} className="hint-popover" role="dialog" aria-label="发起提示">
@@ -1076,8 +1261,31 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
               </div>
             </div>
 
+            <div className="clue-filter-bar">
+              <div className="mode-switch clue-scope-switch" role="tablist" aria-label="线索范围">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={clueFilter === 'all'}
+                  className={clueFilter === 'all' ? 'active' : ''}
+                  onClick={() => setClueFilter('all')}
+                >
+                  全部 ({snapshot.clues.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={clueFilter === 'pinned'}
+                  className={clueFilter === 'pinned' ? 'active' : ''}
+                  onClick={() => setClueFilter('pinned')}
+                >
+                  我固定的 ({myPinnedCount})
+                </button>
+              </div>
+            </div>
+
             <div className="clue-drawer-body">
-              {hintEvents.length > 0 && (
+              {clueFilter === 'all' && hintEvents.length > 0 && (
                 <div className="clue-section">
                   <h3>主理人提示 ({hintEvents.length})</h3>
                   <div className="clue-list">
@@ -1109,35 +1317,52 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
               )}
 
               <div className="clue-section">
-                <h3>已确认线索 ({factClues.length})</h3>
-                {factClues.length === 0 ? (
-                  <p className="empty-state">在回复下点击「记为线索」收录已确认事实。</p>
+                <h3>已确认线索 ({visibleFactClues.length})</h3>
+                {visibleFactClues.length === 0 ? (
+                  <p className="empty-state">
+                    {clueFilter === 'pinned'
+                      ? '还没有固定线索，点击线索右上角「固定」即可收录到个人视图。'
+                      : '在回复下点击「记为线索」收录已确认事实。'}
+                  </p>
                 ) : (
                   <div className="clue-list">
-                    {factClues.map((clue) => {
+                    {visibleFactClues.map((clue) => {
                       const sourceQ = clue.sourceQuestionId
                         ? snapshot.timeline.find((event) => event.type === 'question' && event.questionId === clue.sourceQuestionId)
                         : undefined;
                       const creator = snapshot.players.find((player) => player.id === clue.creatorId);
+                      const isPinned = Boolean(clue.pinnedBy?.includes(snapshot.meId));
                       return (
-                        <article className="clue-item" key={clue.id}>
+                        <article className={`clue-item${isPinned ? ' is-pinned' : ''}`} key={clue.id}>
                           <div className="clue-item-head">
                             <span className="clue-kind fact">已确认</span>
-                            {clue.sourceQuestionId ? (
-                              <small className="clue-source-meta">
-                                <span>{clue.category} · </span>
-                                <button
-                                  type="button"
-                                  className="clue-source-btn"
-                                  onClick={() => jumpToQuestionFromClue(clue.sourceQuestionId!)}
-                                  aria-label={sourceQ?.type === 'question' ? `跳转到 #Q${sourceQ.number}` : '跳转到原问题'}
-                                >
-                                  {sourceQ?.type === 'question' ? `#Q${sourceQ.number}` : '原问题'}
-                                </button>
-                              </small>
-                            ) : (
-                              <small>{clue.category}</small>
-                            )}
+                            <div className="clue-item-head-right">
+                              {clue.sourceQuestionId ? (
+                                <small className="clue-source-meta">
+                                  <span>{clue.category} · </span>
+                                  <button
+                                    type="button"
+                                    className="clue-source-btn"
+                                    onClick={() => jumpToQuestionFromClue(clue.sourceQuestionId!)}
+                                    aria-label={sourceQ?.type === 'question' ? `跳转到 #Q${sourceQ.number}` : '跳转到原问题'}
+                                  >
+                                    {sourceQ?.type === 'question' ? `#Q${sourceQ.number}` : '原问题'}
+                                  </button>
+                                </small>
+                              ) : (
+                                <small>{clue.category}</small>
+                              )}
+                              <button
+                                type="button"
+                                className={`clue-pin-btn${isPinned ? ' is-pinned' : ''}`}
+                                aria-pressed={isPinned}
+                                title={isPinned ? '取消固定' : '固定到个人视图'}
+                                disabled={busy}
+                                onClick={() => void run('clue:pin', { clueId: clue.id, pinned: !isPinned })}
+                              >
+                                {isPinned ? '已固定' : '固定'}
+                              </button>
+                            </div>
                           </div>
                           <strong>{clue.title}</strong>
                           <div className="clue-item-meta">
@@ -1154,18 +1379,35 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
               </div>
 
               <div className="clue-section">
-                <h3>假设 ({hypothesisClues.length})</h3>
-                {hypothesisClues.length === 0 ? (
-                  <p className="empty-state">暂无假设记录。</p>
+                <h3>假设 ({visibleHypothesisClues.length})</h3>
+                {visibleHypothesisClues.length === 0 ? (
+                  <p className="empty-state">
+                    {clueFilter === 'pinned'
+                      ? '还没有固定的假设，点击线索右上角「固定」即可收录到个人视图。'
+                      : '暂无假设记录。'}
+                  </p>
                 ) : (
                   <div className="clue-list">
-                    {hypothesisClues.map((clue) => {
+                    {visibleHypothesisClues.map((clue) => {
                       const creator = snapshot.players.find((player) => player.id === clue.creatorId);
+                      const isPinned = Boolean(clue.pinnedBy?.includes(snapshot.meId));
                       return (
-                        <article className="clue-item" key={clue.id}>
+                        <article className={`clue-item${isPinned ? ' is-pinned' : ''}`} key={clue.id}>
                           <div className="clue-item-head">
                             <span className="clue-kind hypothesis">假设</span>
-                            <small>{clue.category}</small>
+                            <div className="clue-item-head-right">
+                              <small>{clue.category}</small>
+                              <button
+                                type="button"
+                                className={`clue-pin-btn${isPinned ? ' is-pinned' : ''}`}
+                                aria-pressed={isPinned}
+                                title={isPinned ? '取消固定' : '固定到个人视图'}
+                                disabled={busy}
+                                onClick={() => void run('clue:pin', { clueId: clue.id, pinned: !isPinned })}
+                              >
+                                {isPinned ? '已固定' : '固定'}
+                              </button>
+                            </div>
                           </div>
                           <strong>{clue.title}</strong>
                           <div className="clue-item-meta">
@@ -1186,9 +1428,21 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
               className="hypothesis-form"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (!hypothesis.trim() || busy) return;
-                void run('clue:add', { kind: 'hypothesis', category, title: hypothesis }).then((ok) => {
-                  if (ok) setHypothesis('');
+                const trimmed = hypothesis.trim();
+                if (!trimmed || busy) return;
+                const normalized = normalizeClueTitle(trimmed);
+                const existing = normalized
+                  ? hypothesisClues.find((clue) => normalizeClueTitle(clue.title) === normalized)
+                  : undefined;
+                void run('clue:add', { kind: 'hypothesis', category, title: trimmed }).then((ok) => {
+                  if (!ok) return;
+                  setHypothesis('');
+                  if (existing) {
+                    const alreadyPinned = Boolean(existing.pinnedBy?.includes(snapshot.meId));
+                    showHypothesisNotice(alreadyPinned ? '已有相同线索，已在你的固定列表中' : '已有相同线索，已为你固定');
+                  } else {
+                    clearHypothesisNotice();
+                  }
                 });
               }}
             >
@@ -1196,7 +1450,10 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                 aria-label="记录新线索"
                 value={hypothesis}
                 maxLength={120}
-                onChange={(event) => setHypothesis(event.target.value)}
+                onChange={(event) => {
+                  setHypothesis(event.target.value);
+                  if (hypothesisNotice) clearHypothesisNotice();
+                }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && event.nativeEvent.isComposing) {
                     event.preventDefault();
@@ -1220,6 +1477,9 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                 </div>
                 <button type="submit" className="btn btn-sm primary" disabled={busy || !hypothesis.trim()}>添加</button>
               </div>
+              {hypothesisNotice && (
+                <p className="hypothesis-notice" role="status" aria-live="polite">{hypothesisNotice}</p>
+              )}
             </form>
           </div>
         </aside>
@@ -1301,7 +1561,8 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                       <button
                         type="button"
                         className="btn btn-sm primary"
-                        disabled={busy || !answerText.trim()}
+                        disabled={busy || isRevealing || !answerText.trim()}
+                        title={isRevealing ? '正在评分并揭晓真相，无法修改答案' : undefined}
                         onClick={() => {
                           const textAtSubmit = answerText;
                           const versionAtSubmit = answerVersionRef.current;
@@ -1332,10 +1593,14 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                   </section>
                 ) : (
                   <div className="drawer-actions">
+                    {isRevealing && (
+                      <span className="drawer-subtitle reveal-lock-note">正在评分并揭晓真相，无法修改答案</span>
+                    )}
                     <button
                       type="button"
                       className="btn primary"
-                      disabled={busy || !answerText.trim()}
+                      disabled={busy || isRevealing || !answerText.trim()}
+                      title={isRevealing ? '正在评分并揭晓真相，无法修改答案' : undefined}
                       onClick={() => setConfirmSubmit(true)}
                     >
                       {isSubmitted ? '重新提交' : '提交答案'}
@@ -1346,6 +1611,9 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
 
               <div className="submission-progress">
                 <h3>提交进度</h3>
+                <p className="drawer-subtitle submission-progress-meta">
+                  已提交 {onlineLockedCount}/{onlineCount} 人 · 需超过半数（{revealRequiredVotes} 人）房主可直接揭晓
+                </p>
                 <div className="submission-progress-list">
                   {snapshot.players.map((player) => {
                     const sub = snapshot.submissions[player.id];
@@ -1369,25 +1637,46 @@ export function Game({ snapshot, onLeave, onOpenSidebar }: GameProps) {
                     );
                   })}
                 </div>
-                {canTriggerReveal && (
-                  <div className="submission-reveal-foot">
-                    {!me.isHost && !hostOnline && (
-                      <p className="drawer-subtitle reveal-hint">房主当前离线，在线成员可代为揭晓真相</p>
-                    )}
+                <div className="submission-reveal-foot">
+                  {canTriggerReveal && !me.isHost && !hostOnline && (
+                    <p className="drawer-subtitle reveal-hint">房主当前离线，在线成员可代为揭晓真相</p>
+                  )}
+                  {canTriggerReveal && (
                     <button
                       type="button"
                       className="btn primary full"
-                      disabled={busy || revealing || !canReveal}
-                      title={canReveal ? '' : '等待所有在线成员完成提交'}
+                      disabled={busy || revealing || isRevealing || !canHostReveal}
+                      title={
+                        isRevealing
+                          ? '正在评分并揭晓真相'
+                          : canHostReveal
+                            ? ''
+                            : `需超过半数（${revealRequiredVotes} 人）在线成员提交答案，或全员完成提交/跳过`
+                      }
                       onClick={() => {
                         setRevealing(true);
                         void run('result:reveal').finally(() => setRevealing(false));
                       }}
                     >
-                      {revealing ? '正在评分并揭晓…' : '揭晓真相'}
+                      {revealing || isRevealing ? '正在评分并揭晓…' : '揭晓真相'}
                     </button>
-                  </div>
-                )}
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm submission-vote-btn full"
+                    disabled={busy || revealing || !me.online || Boolean(revealRequest)}
+                    title={
+                      revealRequest
+                        ? (isRevealing ? '正在评分并揭晓真相' : '当前已有进行中的揭晓投票')
+                        : '发起投票，超过半数在线成员同意后立即揭晓真相'
+                    }
+                    onClick={() => void run('reveal:request')}
+                  >
+                    {revealRequest
+                      ? (isRevealing ? '正在评分并揭晓…' : '揭晓投票进行中')
+                      : '发起揭晓投票'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

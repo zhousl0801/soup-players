@@ -7,6 +7,11 @@ import { RuleDemoHost } from '../src/server/host';
 import { scoreSubmission } from '../src/server/scoring';
 import { DARK_STORIES } from '../src/server/story-bank-dark';
 
+const midnightStoryIds = new Set([
+  'ST-FROZEN-TUBE', 'ST-WARM-SAUSAGE', 'ST-SEVENTH-NAIL', 'ST-CAMERA-COAT', 'ST-GLASS-EYE-ID',
+  'ST-SAFE-WORD', 'ST-URN-RIB', 'ST-FOURTH-FLOOR-LIFT', 'ST-POSTMORTEM-CONDOM', 'ST-BITTEN-RING',
+]);
+
 const requiredNewStories = [
   'ST-COUNT', 'ST-PHONE', 'ST-PAINTING', 'ST-WINDOW-RAIN', 'ST-MOUNTAIN', 'ST-KNOCK',
   'ST-FIFTH', 'ST-APPLE', 'ST-PEEPHOLE-BLACK', 'ST-RED-EYE', 'ST-OLD-CLOTHES',
@@ -19,11 +24,12 @@ const requiredNewStories = [
   'ST-WEDDING-TAPE', 'ST-EXTRA-TEETH',
   'ST-HIGH-BEAMS', 'ST-SHORT-RINGS', 'ST-DOOR-HOOK',
   'ST-GRAZING', 'ST-GREEN-TEETH', 'ST-DRY-PASSENGER', 'ST-APPLAUSE',
+  ...midnightStoryIds,
 ];
 
-test('题库包含原有 3 题和新增 77 题，每道新题都有来源记录', () => {
-  assert.equal(STORIES.length, 80);
-  assert.equal(DARK_STORIES.length, 77);
+test('题库包含原有 3 题和新增 87 题，每道新题都有来源记录', () => {
+  assert.equal(STORIES.length, 90);
+  assert.equal(DARK_STORIES.length, 87);
   assert.doesNotThrow(() => validateStories(STORIES));
   for (const storyId of requiredNewStories) assert.ok(STORIES.some((story) => story.storyId === storyId), storyId);
   for (const story of DARK_STORIES) {
@@ -41,7 +47,7 @@ test('题库包含原有 3 题和新增 77 题，每道新题都有来源记录'
   for (const storyId of Object.keys(CONTENT_SOURCES)) assert.ok(DARK_STORIES.some((story) => story.storyId === storyId), `多余来源 ${storyId}`);
 });
 
-test('80 道题的 rubric 均能确定性地得到满分，公开卡片不泄露汤底', () => {
+test('90 道题的 rubric 均能确定性地得到满分，公开卡片不泄露汤底', () => {
   const seaStory = STORIES.find((story) => story.storyId === 'ST-SEA');
   assert.ok(seaStory);
   assert.equal(seaStory.path.some((item) => item.includes('汤面')), false, 'ST-SEA path 不应含“汤面”');
@@ -71,10 +77,28 @@ test('80 道题的 rubric 均能确定性地得到满分，公开卡片不泄露
     }
   }
   for (const story of STORIES) {
-    assert.ok(
-      story.answer.length >= 80 && story.answer.length <= 200,
-      `${story.storyId} answer 长度应在 80~200 字之间，实际 ${story.answer.length}`,
-    );
+    const isMidnight = midnightStoryIds.has(story.storyId);
+    if (isMidnight) {
+      assert.ok(
+        story.answer.length >= 400 && story.answer.length <= 700,
+        `${story.storyId} 深夜场 answer 长度应在 400~700 字之间，实际 ${story.answer.length}`,
+      );
+      assert.deepEqual(
+        story.rubric.map((item) => item.weight),
+        [15, 25, 25, 35],
+        `${story.storyId} 深夜场 rubric 权重应为 [15, 25, 25, 35]`,
+      );
+      assert.deepEqual(
+        story.rubric.map((item) => item.core),
+        [false, true, true, true],
+        `${story.storyId} 深夜场 rubric 后三项应为 core: true`,
+      );
+    } else {
+      assert.ok(
+        story.answer.length >= 80 && story.answer.length <= 200,
+        `${story.storyId} answer 长度应在 80~200 字之间，实际 ${story.answer.length}`,
+      );
+    }
     assert.doesNotMatch(
       story.answer,
       /原故事无法确认|改编时|甚至可能|与[^，。；]{1,12}有关/,
@@ -126,6 +150,9 @@ test('80 道题的 rubric 均能确定性地得到满分，公开卡片不泄露
     ['ST-EXECUTIONER-MASK', '城里只有一个刽子手，认出当年处决丈夫的面罩，朋友就是刽子手'],
     ['ST-ELEVATOR-WEIGHT', '电梯没坏，鬼魂导致超重，从镜子里看见它们'],
     ['ST-DOUBLE-ECHO', '小偷接了客厅旧手机，走到卧室门口拧门把手'],
+    ['ST-FROZEN-TUBE', '正常样本应在二到八摄氏度转运盒里；保安是妻子前男友，伪造下午三点出库时间和伪签名想掉包，撞见护士后勒死护士并塞进深冷冻存柜，他想让妻子怀上自己的孩子'],
+    ['ST-WARM-SAUSAGE', '父亲被活关在地下室等到头七当天才放血；母亲灌了人血人肉血肠并拿错端上家祭桌，同一张案板砸碎头部和下颌后剁肉馅混入牙冠，为了阻止转房产并让情妇吃下父亲'],
+    ['ST-BITTEN-RING', '前未婚夫被新娘与现新郎合谋杀害埋在新房花园；戒托暗格藏保险柜密码，挖尸砍指取戒并磨掉旧名改刻；真戒圈口大抹喜油盖腐土味；司仪是前未婚夫多年未见的哥哥，认出家族旧刻花'],
   ];
   for (const [storyId, answer] of naturalCases) {
     const story = STORIES.find((item) => item.storyId === storyId)!;
@@ -142,6 +169,19 @@ test('80 道题的 rubric 均能确定性地得到满分，公开卡片不泄露
     const incompleteMask = scoreSubmission(maskStory, { event: wrongTwist, people: '', motive: '', twist: '' });
     assert.equal(incompleteMask.reverse, 0, `遗漏或错猜核心反转不应命中 reverse：${wrongTwist}`);
     assert.ok(incompleteMask.score < 100, `遗漏或错猜核心反转不应获得满分：${wrongTwist}`);
+  }
+
+  // 深夜场反例：遗漏核心反转不得命中 reverse 或拿到满分
+  const midnightNegativeCases: Array<[string, string]> = [
+    ['ST-FROZEN-TUBE', '正常样本应在二到八摄氏度转运盒里，保安伪造下午三点出库时间和伪签名想掉包，撞见护士后把原管塞进深冷冻存柜并推入冷库'],
+    ['ST-BITTEN-RING', '前未婚夫被新娘与现新郎合谋杀害埋在新房花园，戒托暗格藏保险柜密码，她前夜挖开旧坑取戒并改刻，真戒圈口大用喜油盖腐土味'],
+    ['ST-POSTMORTEM-CONDOM', '婚前协议写明无子嗣财产归情人，情人洗澡时妻子偷配公寓钥匙入室勒死丈夫并带走真套，准备人工授精生下遗腹子'],
+  ];
+  for (const [storyId, incomplete] of midnightNegativeCases) {
+    const story = STORIES.find((item) => item.storyId === storyId)!;
+    const result = scoreSubmission(story, { event: incomplete, people: '', motive: '', twist: '' });
+    assert.equal(result.reverse, 0, `${storyId} 遗漏核心反转不应命中 reverse：${incomplete}`);
+    assert.ok(result.score < 100, `${storyId} 遗漏核心反转不应获得满分：${incomplete}`);
   }
 });
 

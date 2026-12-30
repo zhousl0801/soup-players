@@ -1301,6 +1301,13 @@ textarea { resize: vertical; min-height: 76px; }
   background: rgba(31, 30, 29, 0.06);
   color: var(--muted);
 }
+.reveal-banner {
+  background: var(--accent-soft);
+  border-color: rgba(217, 119, 87, 0.35);
+}
+.reveal-banner .hint-banner-meta {
+  color: #7d4530;
+}
 
 .claude-composer {
   position: relative;
@@ -1572,7 +1579,7 @@ textarea { resize: vertical; min-height: 76px; }
   min-height: 0;
   padding: 12px 16px 14px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 236px;
+  grid-template-columns: minmax(0, 1fr) 256px;
   gap: 16px;
 }
 .submission-editor-col {
@@ -1598,6 +1605,15 @@ textarea { resize: vertical; min-height: 76px; }
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 8px;
 }
+.clue-filter-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 8px 16px 6px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
 .clue-item {
   display: grid;
   gap: 5px;
@@ -1605,8 +1621,40 @@ textarea { resize: vertical; min-height: 76px; }
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--bg);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.clue-item.is-pinned {
+  border-color: rgba(217, 119, 87, 0.38);
+  background: #fdf9f5;
 }
 .clue-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.clue-item-head-right { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.clue-pin-btn {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.clue-pin-btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.clue-pin-btn.is-pinned {
+  background: var(--accent-soft);
+  border-color: rgba(217, 119, 87, 0.42);
+  color: #a94f32;
+}
+.clue-pin-btn.is-pinned:hover:not(:disabled) {
+  background: #efd7cc;
+  border-color: rgba(217, 119, 87, 0.55);
+}
 .clue-source-meta { display: inline-flex; align-items: center; gap: 2px; }
 .clue-source-btn {
   border: 0;
@@ -1648,6 +1696,12 @@ textarea { resize: vertical; min-height: 76px; }
   background: var(--surface);
 }
 .hypothesis-form-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.hypothesis-notice {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #a94f32;
+}
 .clue-tag-group { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
 .clue-tag {
   border: 1px solid var(--line);
@@ -1688,7 +1742,8 @@ textarea { resize: vertical; min-height: 76px; }
 }
 .submit-confirm p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text); }
 .submit-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.drawer-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.drawer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.reveal-lock-note { margin: 0; margin-right: auto; }
 .submission-progress {
   border-left: 1px solid var(--line);
   padding-left: 16px;
@@ -1696,7 +1751,8 @@ textarea { resize: vertical; min-height: 76px; }
   flex-direction: column;
   min-height: 0;
 }
-.submission-progress h3 { margin: 0 0 8px; font-size: 12.5px; font-weight: 500; color: var(--muted); flex: none; }
+.submission-progress h3 { margin: 0 0 4px; font-size: 12.5px; font-weight: 500; color: var(--muted); flex: none; }
+.submission-progress-meta { margin: 0 0 8px; line-height: 1.45; flex: none; }
 .submission-progress-list {
   flex: 1;
   min-height: 0;
@@ -1709,6 +1765,16 @@ textarea { resize: vertical; min-height: 76px; }
   padding-top: 6px;
 }
 .submission-reveal-foot .btn.full { margin-top: 6px; }
+.submission-vote-btn {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--text-secondary);
+}
+.submission-vote-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: rgba(217, 119, 87, 0.35);
+  color: #a94f32;
+}
 .sub-status { font-size: 12px; font-weight: 500; }
 .sub-locked { color: var(--yes); }
 .sub-skip, .sub-draft { color: var(--muted); }
@@ -2295,8 +2361,13 @@ textarea { resize: vertical; min-height: 76px; }
   .bottom-tray { height: clamp(260px, 42vh, 380px); }
   .bottom-tray-header { padding: 2px 12px 8px; }
   .bottom-tray-meta { display: none; }
+  .clue-filter-bar { padding: 8px 12px 6px; }
   .clue-drawer-body { padding: 10px 12px; gap: 12px; }
   .clue-list { grid-template-columns: 1fr; }
+  .clue-pin-btn {
+    min-height: 28px;
+    padding: 2px 10px;
+  }
   .hypothesis-form { padding: 8px 12px 10px; }
   .submission-tray-body {
     display: flex;

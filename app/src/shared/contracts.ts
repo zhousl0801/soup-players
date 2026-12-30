@@ -173,6 +173,14 @@ export interface HintRequestView {
   status?: 'voting' | 'generating';
 }
 
+export interface RevealRequestView {
+  requesterId: string;
+  confirmedIds: string[];
+  rejectedIds?: string[];
+  requiredVotes?: number;
+  status?: 'voting' | 'revealing';
+}
+
 export interface ClueView {
   id: string;
   kind: 'fact' | 'hypothesis';
@@ -180,6 +188,20 @@ export interface ClueView {
   title: string;
   sourceQuestionId?: string;
   creatorId: string;
+  pinnedBy?: string[];
+}
+
+export function normalizeClueTitle(title: string): string {
+  return title
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[。！？.!?]+$/, '')
+    .trim()
+    .toLowerCase();
+}
+
+export function normalizeFactClueKey(title: string): string {
+  return normalizeClueTitle(title.trim().replace(/^#q\d+(?:[\s·]+|$)/i, ''));
 }
 
 export type RubricMatchStatus = 'full' | 'partial' | 'miss';
@@ -277,6 +299,7 @@ export interface RoomSnapshot {
   playedStoryIds: string[];
   hostMode: HostMode;
   hintRequest: HintRequestView | null;
+  revealRequest: RevealRequestView | null;
   seq: number;
 }
 
@@ -334,6 +357,11 @@ export interface ClueCommand extends CommandEnvelope {
   sourceQuestionId?: string;
 }
 
+export interface CluePinCommand extends CommandEnvelope {
+  clueId: string;
+  pinned: boolean;
+}
+
 export interface SaveDraftCommand extends CommandEnvelope {
   draft: FinalDraft;
 }
@@ -389,7 +417,12 @@ export interface ClientToServerEvents {
   'hint:confirm': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'hint:reject': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'hint:cancel': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'reveal:request': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'reveal:confirm': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'reveal:reject': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
+  'reveal:cancel': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;
   'clue:add': (payload: ClueCommand, ack: (result: Ack) => void) => void;
+  'clue:pin': (payload: CluePinCommand, ack: (result: Ack) => void) => void;
   'submission:save': (payload: SaveDraftCommand, ack: (result: Ack) => void) => void;
   'submission:lock': (payload: SaveDraftCommand, ack: (result: Ack) => void) => void;
   'submission:skip': (payload: CommandEnvelope, ack: (result: Ack) => void) => void;

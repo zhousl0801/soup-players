@@ -47,6 +47,12 @@ const ORIGINAL: ContentSource = {
   accessedAt: '2026-12-25',
   rightsStatus: 'internal-original',
 };
+const ORIGINAL_MIDNIGHT: ContentSource = {
+  label: '深夜场原创高难黑汤（内部试玩）',
+  url: '',
+  accessedAt: '2026-12-28',
+  rightsStatus: 'internal-original',
+};
 
 /** Server-side provenance ledger; never included in public story snapshots. */
 const BILI_CLASSICS: ContentSource = {
@@ -154,4 +160,14 @@ export const CONTENT_SOURCES: Record<string, ContentSource[]> = {
     accessedAt: '2026-12-29',
     rightsStatus: 'internal-play-license-review-pending',
   }],
+  'ST-FROZEN-TUBE': [ORIGINAL_MIDNIGHT],
+  'ST-WARM-SAUSAGE': [ORIGINAL_MIDNIGHT],
+  'ST-SEVENTH-NAIL': [ORIGINAL_MIDNIGHT],
+  'ST-CAMERA-COAT': [ORIGINAL_MIDNIGHT],
+  'ST-GLASS-EYE-ID': [ORIGINAL_MIDNIGHT],
+  'ST-SAFE-WORD': [ORIGINAL_MIDNIGHT],
+  'ST-URN-RIB': [ORIGINAL_MIDNIGHT],
+  'ST-FOURTH-FLOOR-LIFT': [ORIGINAL_MIDNIGHT],
+  'ST-POSTMORTEM-CONDOM': [ORIGINAL_MIDNIGHT],
+  'ST-BITTEN-RING': [ORIGINAL_MIDNIGHT],
 };

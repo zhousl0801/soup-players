@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MemoryRoomRepository } from '../src/server/repository';
 import { RoomService } from '../src/server/room-service';
-import { PLAYER_COLORS } from '../src/shared/contracts';
+import { PLAYER_COLORS, normalizeClueTitle, normalizeFactClueKey } from '../src/shared/contracts';
 import { adjudicate } from '../src/server/ai/adjudicator';
 import { precisionForAttempts, rankRows, scoreSubmission } from '../src/server/scoring';
 import { STORIES } from '../src/server/content';
@@ -546,7 +546,7 @@ test('对局中房主 leave 自动移交并写系统消息；房主断线离线�
   assert.equal(room.phase, 'result');
 });
 
-test('addClue 同一 sourceQuestionId 幂等防重', async () => {
+test('addClue 同一 sourceQuestionId 幂等防重并自动固定操作者', async () => {
   const service = new RoomService(new MemoryRoomRepository(), () => 0);
   const { room, player: host } = await service.create('房主', 'h-clue');
   const { player: guest } = await service.join(room.code, '访客', 'g-clue');
@@ -555,13 +555,106 @@ test('addClue 同一 sourceQuestionId 幂等防重', async () => {
   await service.completeQuestion(room.code, q1.questionId, { type: 'yes', text: '是。' });
 
   await service.addClue(host.id, 'clue-1', { kind: 'fact', category: '时间', title: '过去有海难', sourceQuestionId: q1.questionId });
+  assert.deepEqual(room.clues[0]?.pinnedBy, [host.id]);
   await service.addClue(guest.id, 'clue-2', { kind: 'fact', category: '时间', title: '重复标记的海难', sourceQuestionId: q1.questionId });
   assert.equal(room.clues.length, 1);
   assert.equal(room.clues[0]?.title, '过去有海难');
+  assert.equal(room.clues[0]?.creatorId, host.id);
+  assert.deepEqual(room.clues[0]?.pinnedBy, [host.id, guest.id]);
 
   await service.addClue(guest.id, 'clue-hypo-1', { kind: 'hypothesis', category: '其他', title: '猜测A' });
   await service.addClue(guest.id, 'clue-hypo-2', { kind: 'hypothesis', category: '其他', title: '猜测B' });
   assert.equal(room.clues.length, 3);
+});
+
+test('线索归一化去重（fact 核心内容与复核同步后 / hypothesis 跨分类）及 setCluePin 幂等与异常校验', async () => {
+  assert.equal(normalizeClueTitle('  Hello   World。！？  '), 'hello world');
+  assert.equal(normalizeClueTitle('他被下毒了! '), '他被下毒了');
+  assert.equal(normalizeFactClueKey('#Q1 · 多年前有海难吗？ → 是。'), '多年前有海难吗？ → 是');
+  assert.equal(normalizeFactClueKey('  #Q12   多年前有海难吗？ → 是!'), '多年前有海难吗？ → 是');
+  assert.equal(normalizeFactClueKey('#q3·海难吗 → 不是。'), '海难吗 → 不是');
+
+  const story = STORIES[0]!;
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'h-pin');
+  const { player: guest } = await service.join(room.code, '访客', 'g-pin');
+
+  // 非 game 阶段不可固定
+  await assert.rejects(
+    service.setCluePin(host.id, 'pin-lobby', { clueId: '00000000-0000-4000-8000-000000000001', pinned: true }),
+    (error: unknown) => error instanceof DomainError && error.code === 'GAME_ONLY',
+  );
+
+  await service.startGame(host.id, 'sg-pin', story.storyId);
+
+  // fact 核心内容去重（不同 sourceQuestionId，含复核更正后同步文本再比对）
+  const q1 = await service.askQuestion(host.id, 'q-pin-1', '他是中毒了吗？');
+  await service.completeQuestion(room.code, q1.questionId, adjudicate(story, q1.questionId, {
+    subQuestions: ['他是中毒了吗？'], candidateFactIds: ['ST-SEA.f04'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'no',
+  }, []));
+  const q2 = await service.askQuestion(guest.id, 'q-pin-2', '他是中毒了吗');
+  await service.completeQuestion(room.code, q2.questionId, adjudicate(story, q2.questionId, {
+    subQuestions: ['他是中毒了吗'], candidateFactIds: ['ST-SEA.f04'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'yes',
+  }, []));
+  await service.beginChallenge(guest.id, 'ch-pin-2', q2.questionId);
+  await service.completeChallenge(room.code, q2.questionId, adjudicate(story, q2.questionId, {
+    subQuestions: ['他是中毒了吗'], candidateFactIds: ['ST-SEA.f04'], polarity: 'affirmative',
+    compound: false, falsePremise: false, premises: [], uncertainty: 0.1, directAnswer: 'no',
+  }, [], { reviewMode: true }));
+
+  await service.addClue(host.id, 'fact-pin-1', {
+    kind: 'fact', category: '手法', title: '#Q1 他是中毒了吗 → 不是。', sourceQuestionId: q1.questionId,
+  });
+  await service.addClue(guest.id, 'fact-pin-2', {
+    kind: 'fact', category: '其他', title: '#Q2 · 他是中毒了吗 → 是。', sourceQuestionId: q2.questionId,
+  });
+  assert.equal(room.clues.length, 1, '同步有效回答文本后核心内容相同的 fact 应去重');
+  assert.equal(room.clues[0]?.creatorId, host.id, '去重应保留原创建者以不影响细节捕手统计');
+  assert.deepEqual(room.clues[0]?.pinnedBy, [host.id, guest.id]);
+
+  // hypothesis 跨分类归一化去重
+  await service.addClue(host.id, 'hypo-pin-1', { kind: 'hypothesis', category: '手法', title: '  Maybe   Poison。 ' });
+  await service.addClue(guest.id, 'hypo-pin-2', { kind: 'hypothesis', category: '动机', title: 'maybe poison!' });
+  assert.equal(room.clues.length, 2, '跨分类归一化相同的 hypothesis 应去重');
+  const hypoClue = room.clues[1]!;
+  assert.equal(hypoClue.category, '手法');
+  assert.equal(hypoClue.creatorId, host.id);
+  assert.deepEqual(hypoClue.pinnedBy, [host.id, guest.id]);
+
+  // setCluePin 幂等增删与快照隔离拷贝
+  const seqAfterAdd = room.seq;
+  await service.setCluePin(guest.id, 'pin-add-dup', { clueId: hypoClue.id, pinned: true });
+  assert.equal(room.seq, seqAfterAdd, '重复固定应幂等且不推进 seq');
+  await service.setCluePin(guest.id, 'pin-remove-1', { clueId: hypoClue.id, pinned: false });
+  assert.deepEqual(hypoClue.pinnedBy, [host.id]);
+  const seqAfterRemove = room.seq;
+  await service.setCluePin(guest.id, 'pin-remove-dup', { clueId: hypoClue.id, pinned: false });
+  assert.equal(room.seq, seqAfterRemove, '重复取消固定应幂等且不推进 seq');
+  await service.setCluePin(guest.id, 'pin-add-back', { clueId: hypoClue.id, pinned: true });
+  assert.deepEqual(hypoClue.pinnedBy, [host.id, guest.id]);
+
+  const snap = service.snapshot(room, host.id);
+  const snapClue = snap.clues.find((item) => item.id === hypoClue.id)!;
+  snapClue.pinnedBy!.push('mutated-id');
+  assert.deepEqual(hypoClue.pinnedBy, [host.id, guest.id], 'snapshot 应拷贝 pinnedBy 数组避免共享引用');
+
+  // 不存在的线索报错 CLUE_NOT_FOUND
+  await assert.rejects(
+    service.setCluePin(host.id, 'pin-missing', { clueId: '00000000-0000-4000-8000-000000000001', pinned: true }),
+    (error: unknown) => error instanceof DomainError && error.code === 'CLUE_NOT_FOUND',
+  );
+
+  // 结算奖项「细节捕手」仍归属原创建者
+  await service.lockSubmission(host.id, 'pin-lock-h', perfectDraft);
+  await service.skipSubmission(guest.id, 'pin-skip-g');
+  await service.reveal(host.id, 'pin-reveal');
+  assert.equal(room.result?.awards?.find((award) => award.id === 'clue_hunter')?.playerId, host.id);
+  await assert.rejects(
+    service.setCluePin(host.id, 'pin-result', { clueId: hypoClue.id, pinned: false }),
+    (error: unknown) => error instanceof DomainError && error.code === 'GAME_ONLY',
+  );
 });
 
 test('连续非推进回答不再触发自动提示，独立复核修正不改旧回答并更新 decisions', async () => {
@@ -611,11 +704,11 @@ test('连续非推进回答不再触发自动提示，独立复核修正不改�
   assert.deepEqual(room.decisions[q4.questionId]?.coveredFactIds, ['ST-SEA.f01', 'ST-SEA.f03']);
 });
 
-test('整库 80 道题二级分类收敛为 9 个清晰分类且不含“汤”字', () => {
-  const allowed = new Set(['恐怖', '悬疑', '灵异', '心理', '现实惊悚', '都市惊悚', '空间', '温情', '搞笑']);
-  assert.equal(STORIES.length, 80);
+test('整库 90 道题二级分类收敛为 12 个清晰分类且不含“汤”字', () => {
+  const allowed = new Set(['恐怖', '悬疑', '灵异', '心理', '现实惊悚', '都市惊悚', '空间', '温情', '搞笑', '情色犯罪', '血腥犯罪', '恐怖犯罪']);
+  assert.equal(STORIES.length, 90);
   const themes = new Set(STORIES.map((story) => story.theme));
-  assert.equal(themes.size, 9);
+  assert.equal(themes.size, 12);
   for (const theme of themes) {
     assert.ok(allowed.has(theme), `未预期的二级分类: ${theme}`);
     assert.equal(theme.includes('汤'), false, `二级分类不应包含“汤”字: ${theme}`);
@@ -940,4 +1033,487 @@ test('新版评分：个人提交快照消除提示连坐、支持三档语义�
   assert.equal(result.awards?.find((a) => a.id === 'sharp_insight')?.playerId, earlyHost.id);
   assert.equal(result.awards?.find((a) => a.id === 'clue_hunter')?.playerId, earlyHost.id);
   assert.ok(result.roundSummary?.includes('早交房主'));
+});
+
+test('过半提交揭晓策略：2/3/4/5 人严格过半边界、skip 兼容、缺交结算与权限校验', async () => {
+  const cases = [
+    { total: 2, failLocked: 1, passLocked: 2 },
+    { total: 3, failLocked: 1, passLocked: 2 },
+    { total: 4, failLocked: 2, passLocked: 3 },
+    { total: 5, failLocked: 2, passLocked: 3 },
+  ];
+
+  for (const { total, failLocked, passLocked } of cases) {
+    const service = new RoomService(new MemoryRoomRepository(), () => 0);
+    const { room, player: host } = await service.create(`房主${total}`, `h-${total}`);
+    const players = [host];
+    for (let i = 1; i < total; i += 1) {
+      const { player } = await service.join(room.code, `成员${i}`, `g-${total}-${i}`);
+      players.push(player);
+    }
+    await service.startGame(host.id, `sg-${total}`, 'ST-SEA');
+
+    for (let i = 0; i < failLocked; i += 1) {
+      await service.lockSubmission(players[i]!.id, `fail-lock-${total}-${i}`, perfectDraft);
+    }
+    assert.throws(
+      () => service.prepareRevealEvaluations(host.id, `h-${total}`),
+      (error: unknown) => error instanceof DomainError && error.code === 'SUBMISSIONS_PENDING',
+      `${total} 人局仅 ${failLocked} 人提交时 prepareRevealEvaluations 应拒绝`,
+    );
+    await assert.rejects(
+      service.reveal(host.id, `fail-rev-${total}`),
+      (error: unknown) => error instanceof DomainError && error.code === 'SUBMISSIONS_PENDING',
+      `${total} 人局仅 ${failLocked} 人提交时 reveal 应拒绝`,
+    );
+
+    await service.lockSubmission(players[passLocked - 1]!.id, `pass-lock-${total}`, perfectDraft);
+
+    // 房主在线时非房主仍不可直接揭晓
+    await assert.rejects(
+      service.reveal(players[1]!.id, `non-host-rev-${total}`),
+      (error: unknown) => error instanceof DomainError && error.code === 'HOST_ONLY',
+    );
+
+    const prepared = service.prepareRevealEvaluations(host.id, `h-${total}`);
+    assert.equal(prepared.submissions.length, passLocked);
+    await service.reveal(host.id, `pass-rev-${total}`);
+    assert.equal(room.phase, 'result');
+    for (let i = passLocked; i < total; i += 1) {
+      const missingRow = room.result?.rows.find((row) => row.playerId === players[i]!.id);
+      assert.equal(missingRow?.status, 'missing');
+      assert.equal(missingRow?.draft, null);
+      assert.equal(missingRow?.score, 0);
+    }
+  }
+
+  // 兼容全员 locked/skip：3 人局 1 locked + 2 skip 仍可揭晓；直接揭晓会清理进行中的投票
+  const skipService = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room: skipRoom, player: skipHost } = await skipService.create('房主', 'sh');
+  const { player: sg1 } = await skipService.join(skipRoom.code, '队友1', 'sg1');
+  const { player: sg2 } = await skipService.join(skipRoom.code, '队友2', 'sg2');
+  await skipService.startGame(skipHost.id, 'sg-skip-compat', 'ST-SEA');
+  await skipService.requestHint(sg1.id, 'hr-clear');
+  await skipService.requestReveal(sg2.id, 'rr-clear');
+  assert.ok(skipRoom.hintRequest);
+  assert.ok(skipRoom.revealRequest);
+  await skipService.lockSubmission(skipHost.id, 'sl-h', perfectDraft);
+  await skipService.skipSubmission(sg1.id, 'ss-1');
+  await skipService.skipSubmission(sg2.id, 'ss-2');
+  await skipService.reveal(skipHost.id, 'rev-skip-compat');
+  assert.equal(skipRoom.phase, 'result');
+  assert.equal(skipRoom.hintRequest, null);
+  assert.equal(skipRoom.revealRequest, null);
+});
+
+test('揭晓投票：过半同意自动揭晓、反对否决取消、改票互斥、离线不计分母、取消权限与 revealing 状态锁定', async () => {
+  // 1. 5 人局（严格过半需 3 票）：反对 2 人不取消，改票支持与第 3 人反对否决
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'vh');
+  const guests: Array<typeof host> = [];
+  for (let i = 1; i <= 4; i += 1) {
+    guests.push((await service.join(room.code, `成员${i}`, `vg${i}`)).player);
+  }
+  await service.startGame(host.id, 'vg-start', 'ST-SEA');
+
+  // 无进行中投票时操作均拒绝
+  await assert.rejects(
+    service.confirmReveal(host.id, 'no-req-confirm'),
+    (error: unknown) => error instanceof DomainError && error.code === 'NO_REVEAL_REQUEST',
+  );
+
+  // 非房主在 0 人提交时也可发起揭晓投票
+  const req1 = await service.requestReveal(guests[0]!.id, 'vr-1');
+  assert.equal(req1.approved, false);
+  assert.equal(service.snapshot(room, host.id).revealRequest?.requiredVotes, 3);
+  await assert.rejects(
+    service.requestReveal(host.id, 'vr-dup'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_REQUEST_EXISTS',
+  );
+
+  // 其他非房主无权取消
+  await assert.rejects(
+    service.cancelReveal(guests[1]!.id, 'vc-denied'),
+    (error: unknown) => error instanceof DomainError && error.code === 'NOT_ALLOWED',
+  );
+
+  // 2 人反对仍可能达成 3 票，不取消；guests[1] 随后改票同意
+  await service.rejectReveal(guests[1]!.id, 'vrj-1');
+  await service.rejectReveal(guests[2]!.id, 'vrj-2');
+  assert.ok(room.revealRequest);
+  await service.confirmReveal(guests[1]!.id, 'vcf-switch');
+  assert.deepEqual(room.revealRequest?.rejectedIds, [guests[2]!.id]);
+  assert.deepEqual(room.revealRequest?.confirmedIds, [guests[0]!.id, guests[1]!.id]);
+
+  // guests[1] 再改回反对 + guests[3] 反对 => 5 - 3 = 2 < 3 自动取消
+  await service.rejectReveal(guests[1]!.id, 'vrj-switch-back');
+  assert.ok(room.revealRequest);
+  await service.rejectReveal(guests[3]!.id, 'vrj-3');
+  assert.equal(room.revealRequest, null);
+  assert.ok(room.timeline.some((event) => event.type === 'system' && event.text === '揭晓投票未获过半同意，已取消。'));
+
+  // 发起人与房主均可取消
+  await service.requestReveal(guests[0]!.id, 'vr-2');
+  await service.cancelReveal(host.id, 'vc-host');
+  assert.equal(room.revealRequest, null);
+  await service.requestReveal(guests[0]!.id, 'vr-3');
+  await service.cancelReveal(guests[0]!.id, 'vc-requester');
+  assert.equal(room.revealRequest, null);
+
+  // 离线成员不计入在线分母：2 人离线 => 在线 3 人，严格过半需 2 票
+  await service.disconnect(guests[2]!.id, 'vg3');
+  await service.disconnect(guests[3]!.id, 'vg4');
+  await assert.rejects(
+    service.requestReveal(guests[2]!.id, 'vr-offline'),
+    (error: unknown) => error instanceof DomainError && error.code === 'PLAYER_OFFLINE',
+  );
+  await service.lockSubmission(host.id, 'vl-host', perfectDraft);
+  await service.requestHint(host.id, 'vh-clear');
+  await service.requestReveal(guests[0]!.id, 'vr-online-3');
+  assert.equal(service.snapshot(room, host.id).revealRequest?.requiredVotes, 2);
+  const passed = await service.confirmReveal(guests[1]!.id, 'vcf-pass-3');
+  assert.equal(passed.approved, true);
+  assert.equal(room.phase, 'result');
+  assert.equal(room.revealRequest, null);
+  assert.equal(room.hintRequest, null);
+  assert.equal(room.result?.rows.find((row) => row.playerId === guests[0]!.id)?.status, 'missing');
+  assert.equal(room.result?.rows.find((row) => row.playerId === guests[2]!.id)?.status, 'missing');
+
+  // 2. 延迟结算模式（openai-compatible）：进入 revealing 后禁止修改答案与重复揭晓/投票/取消，并支持 1 人直通与结算完成
+  const asyncService = new RoomService(new MemoryRoomRepository(), () => 0, 'openai-compatible');
+  const { room: ar, player: ah } = await asyncService.create('异步房主', 'ah');
+  const { player: ag } = await asyncService.join(ar.code, '异步访客', 'ag');
+  await asyncService.startGame(ah.id, 'asg', 'ST-SEA');
+  await asyncService.lockSubmission(ah.id, 'al-1', perfectDraft);
+  await asyncService.requestReveal(ag.id, 'ar-1', { deferReveal: true });
+  const deferred = await asyncService.confirmReveal(ah.id, 'ac-1', { deferReveal: true });
+  assert.equal(deferred.approved, true);
+  assert.equal(ar.revealRequest?.status, 'revealing');
+  assert.equal(ar.phase, 'game');
+
+  await assert.rejects(
+    asyncService.saveDraft(ag.id, 'ab-save', perfectDraft),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.lockSubmission(ah.id, 'ab-lock', perfectDraft),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.skipSubmission(ag.id, 'ab-skip'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.requestReveal(ah.id, 'ab-req'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.confirmReveal(ah.id, 'ab-conf'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.rejectReveal(ag.id, 'ab-rej'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.cancelReveal(ah.id, 'ab-cancel'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  assert.throws(
+    () => asyncService.prepareRevealEvaluations(ah.id, 'ah'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    asyncService.reveal(ah.id, 'ab-rev'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+
+  const work = asyncService.revealVoteWork(ar.code, ar.roundId ?? null);
+  assert.equal(work.submissions.length, 1);
+  await asyncService.completeRevealVote(ar.code, { [ah.id]: { matchedIds: ['F1', 'F2', 'C1', 'R1', 'F3'], feedback: '投票异步语义评分' } }, ar.roundId ?? null);
+  assert.equal(ar.phase, 'result');
+  assert.equal(ar.revealRequest, null);
+  assert.equal(ar.result?.rows.find((row) => row.playerId === ah.id)?.feedback, '投票异步语义评分');
+
+  // 单人在线发起投票：非延迟模式直接揭晓，延迟模式进入 revealing
+  await asyncService.again(ah.id, 'a-again');
+  await asyncService.startGame(ah.id, 'asg-2', 'ST-SEA');
+  await asyncService.disconnect(ag.id, 'ag');
+  const soloDeferred = await asyncService.requestReveal(ah.id, 'ar-solo-defer', { deferReveal: true });
+  assert.equal(soloDeferred.approved, true);
+  assert.equal(asyncService.snapshot(ar, ah.id).revealRequest?.status, 'revealing');
+  await asyncService.completeRevealVote(ar.code, undefined, ar.roundId ?? null);
+  assert.equal(ar.phase, 'result');
+  assert.equal(asyncService.snapshot(ar, ah.id).revealRequest, null);
+});
+
+test('game 阶段允许新玩家加入：初始化 submissions、可见历史、参与互动与按全局状态结算', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'mj-h', 'c1');
+  const { player: guest } = await service.join(room.code, '队友', 'mj-g', 'c2');
+  await service.startGame(host.id, 'mj-sg', 'ST-SEA');
+
+  const q1 = await service.askQuestion(host.id, 'mj-q1', '多年前有海难吗？');
+  await service.completeQuestion(room.code, q1.questionId, { type: 'yes', text: '是。' });
+  await service.requestHint(host.id, 'mj-hreq');
+  await service.confirmHint(guest.id, 'mj-hconf');
+  assert.equal(room.timeline.filter((event) => event.type === 'hint').length, 1);
+
+  const { player: late } = await service.join(room.code, '中途加入者', 'mj-late', 'c2');
+  assert.equal(late.seat, 3);
+  assert.notEqual(late.color, host.color);
+  assert.notEqual(late.color, guest.color);
+  assert.deepEqual(room.submissions[late.id], {
+    status: 'draft',
+    draft: { event: '', people: '', motive: '', twist: '' },
+    submitCount: 0,
+  });
+
+  const lateSnap = service.snapshot(room, late.id);
+  assert.equal(lateSnap.phase, 'game');
+  assert.equal(lateSnap.lockedStory?.storyId, 'ST-SEA');
+  assert.equal(lateSnap.mySubmission.status, 'draft');
+  assert.equal(lateSnap.mySubmission.submitCount, 0);
+  assert.ok(lateSnap.timeline.some((event) => event.type === 'question' && event.questionId === q1.questionId));
+  assert.ok(lateSnap.timeline.some((event) => event.type === 'answer' && event.questionId === q1.questionId));
+  assert.ok(lateSnap.timeline.some((event) => event.type === 'system' && event.text === '中途加入者 加入了会话。'));
+
+  await service.sendDiscussion(late.id, 'mj-chat', '我刚进来看懂了！');
+  const q2 = await service.askQuestion(late.id, 'mj-q2', '当时有同伴吗？');
+  await service.completeQuestion(room.code, q2.questionId, { type: 'yes', text: '是。' });
+  await service.lockSubmission(late.id, 'mj-late-lock', perfectDraft);
+  await service.lockSubmission(host.id, 'mj-host-lock', { event: '完全不知道', people: '', motive: '', twist: '' });
+  await service.skipSubmission(guest.id, 'mj-guest-skip');
+  await service.reveal(host.id, 'mj-reveal');
+
+  const resultSnap = service.snapshot(room, late.id);
+  assert.equal(resultSnap.phase, 'result');
+  const lateRow = resultSnap.result?.rows?.find((row) => row.playerId === late.id);
+  assert.ok(lateRow);
+  assert.equal(lateRow.status, 'locked');
+  assert.equal(lateRow.hintsUsedAtSubmit, 1);
+  assert.equal(lateRow.questionsAtSubmit, 2);
+  assert.equal(lateRow.contentScore, 100);
+  assert.equal(lateRow.precisionScore, 95);
+  assert.equal(lateRow.score, 95);
+  assert.equal(lateRow.contribution?.totalQuestions, 1);
+  assert.deepEqual(resultSnap.result?.winnerIds, [late.id]);
+  assert.equal(resultSnap.roomScores[late.id], 1);
+});
+
+test('game 阶段同名加入不覆盖离线非房主，满 8 席（含离线）拒绝加入', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'dup-h');
+  const { player: offlineGuest, token: offlineToken } = await service.join(room.code, '同名成员', 'dup-off');
+  await service.startGame(host.id, 'dup-sg', 'ST-SEA');
+
+  const q1 = await service.askQuestion(offlineGuest.id, 'dup-q1', '有海难吗？');
+  await service.saveDraft(offlineGuest.id, 'dup-draft', { event: '离线草稿', people: '', motive: '', twist: '' });
+  await service.disconnect(offlineGuest.id, 'dup-off');
+
+  const { player: newcomer } = await service.join(room.code, '同名成员', 'dup-new');
+  assert.notEqual(newcomer.id, offlineGuest.id);
+  assert.equal(room.players.length, 3);
+  assert.equal(room.players.find((player) => player.id === offlineGuest.id)?.seat, 2);
+  assert.equal(room.players.find((player) => player.id === offlineGuest.id)?.online, false);
+  const q1Event = room.timeline.find((event) => event.type === 'question' && event.questionId === q1.questionId);
+  assert.equal(q1Event?.type === 'question' ? q1Event.actorId : undefined, offlineGuest.id);
+  assert.equal(room.submissions[offlineGuest.id]?.draft.event, '离线草稿');
+
+  // 原离线成员仍可通过令牌恢复身份
+  const resumed = await service.resume(room.code, offlineToken, 'dup-off-back');
+  assert.equal(resumed.player.id, offlineGuest.id);
+  assert.equal(resumed.player.online, true);
+  assert.equal(service.snapshot(room, offlineGuest.id).mySubmission.draft?.event, '离线草稿');
+
+  // 填满 8 席并将同名非房主置为离线，第 9 人仍返回 ROOM_FULL
+  for (let i = 0; i < 5; i += 1) {
+    await service.join(room.code, `补位${i}`, `fill-${i}`);
+  }
+  assert.equal(room.players.length, 8);
+  await service.disconnect(offlineGuest.id, 'dup-off-back');
+  await assert.rejects(
+    service.join(room.code, '同名成员', 'ninth-game'),
+    (error: unknown) => error instanceof DomainError && error.code === 'ROOM_FULL',
+  );
+  assert.equal(room.players.length, 8);
+  assert.equal(room.players.some((player) => player.id === offlineGuest.id), true);
+});
+
+test('dissolved 阶段与 game revealing 阶段拒绝新玩家加入', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0, 'openai-compatible');
+  const { room, player: host } = await service.create('房主', 'block-h');
+  const { player: guest } = await service.join(room.code, '访客', 'block-g');
+  await service.startGame(host.id, 'block-sg', 'ST-SEA');
+
+  await service.requestReveal(guest.id, 'block-rr', { deferReveal: true });
+  await service.confirmReveal(host.id, 'block-rc', { deferReveal: true });
+  assert.equal(room.revealRequest?.status, 'revealing');
+  await assert.rejects(
+    service.join(room.code, '评分中闯入者', 'block-late'),
+    (error: unknown) => error instanceof DomainError && error.code === 'REVEAL_IN_PROGRESS',
+  );
+  assert.equal(room.players.length, 2);
+
+  await service.completeRevealVote(room.code, undefined, room.roundId ?? null);
+  await service.dissolve(host.id, 'block-dissolve');
+  await assert.rejects(
+    service.join(room.code, '解散后访客', 'block-after-dissolve'),
+    (error: unknown) => error instanceof DomainError && error.code === 'ROOM_DISSOLVED',
+  );
+  assert.equal(room.players.length, 2);
+});
+
+test('game 阶段 join 保存失败时完整回滚新玩家与新增 submissions 记录', async () => {
+  const backing = new MemoryRoomRepository();
+  let failSave = false;
+  const repo = {
+    get: (code: string) => backing.get(code),
+    list: () => backing.list(),
+    save: (room: Parameters<MemoryRoomRepository['save']>[0]) => {
+      if (failSave) throw new Error('disk full');
+      backing.save(room);
+    },
+    delete: (code: string) => backing.delete(code),
+  };
+  const service = new RoomService(repo, () => 0);
+  const { room, player: host } = await service.create('房主', 'rb-h');
+  await service.join(room.code, '访客', 'rb-g');
+  await service.startGame(host.id, 'rb-sg', 'ST-SEA');
+
+  const prevPlayers = room.players.map((player) => player.id);
+  const prevSubKeys = Object.keys(room.submissions);
+  const prevTimelineLen = room.timeline.length;
+  const prevSeq = room.seq;
+  const prevUpdatedAt = room.updatedAt;
+  const prevExpiresAt = room.expiresAt;
+
+  failSave = true;
+  await assert.rejects(service.join(room.code, '失败新玩家', 'rb-late'), /disk full/);
+  assert.deepEqual(room.players.map((player) => player.id), prevPlayers);
+  assert.deepEqual(Object.keys(room.submissions), prevSubKeys);
+  assert.equal(room.timeline.length, prevTimelineLen);
+  assert.equal(room.seq, prevSeq);
+  assert.equal(room.updatedAt, prevUpdatedAt);
+  assert.equal(room.expiresAt, prevExpiresAt);
+
+  failSave = false;
+  const retried = await service.join(room.code, '重试新玩家', 'rb-late');
+  assert.equal(room.players.length, 3);
+  assert.ok(room.submissions[retried.player.id]);
+});
+
+test('game 中途加入动态更新 hint/reveal 投票阈值并可参与表态，异步揭晓期间加入触发 SUBMISSIONS_CHANGED', async () => {
+  // 1. 提示投票：4 -> 5 人时 requiredVotes 从 2 变为 3，新玩家可同意或反对
+  const hintService = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room: hRoom, player: hHost } = await hintService.create('房主', 'hv-h');
+  const hGuests = [
+    (await hintService.join(hRoom.code, 'G1', 'hv-g1')).player,
+    (await hintService.join(hRoom.code, 'G2', 'hv-g2')).player,
+    (await hintService.join(hRoom.code, 'G3', 'hv-g3')).player,
+  ];
+  await hintService.startGame(hHost.id, 'hv-sg', 'ST-SEA');
+
+  await hintService.requestHint(hGuests[0]!.id, 'hv-req');
+  assert.equal(hintService.snapshot(hRoom, hHost.id).hintRequest?.requiredVotes, 2);
+
+  const { player: hNew } = await hintService.join(hRoom.code, '新成员H', 'hv-new');
+  assert.equal(hintService.snapshot(hRoom, hNew.id).hintRequest?.requiredVotes, 3);
+
+  const hConf1 = await hintService.confirmHint(hGuests[1]!.id, 'hv-c1');
+  assert.equal(hConf1.approved, false, '在线增至 5 人后 2 票不应直接通过提示投票');
+  await hintService.rejectHint(hNew.id, 'hv-new-rej');
+  assert.deepEqual(hRoom.hintRequest?.rejectedIds, [hNew.id]);
+  const hConf2 = await hintService.confirmHint(hNew.id, 'hv-new-conf');
+  assert.equal(hConf2.approved, true);
+  assert.equal(hRoom.timeline.filter((event) => event.type === 'hint').length, 1);
+
+  // 2. 揭晓投票：3 -> 4 人时 requiredVotes 从 2 变为 3，新玩家可参与反对并否决或同意通过
+  const revService = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room: rRoom, player: rHost } = await revService.create('房主', 'rv-h');
+  const rG1 = (await revService.join(rRoom.code, 'G1', 'rv-g1')).player;
+  const rG2 = (await revService.join(rRoom.code, 'G2', 'rv-g2')).player;
+  await revService.startGame(rHost.id, 'rv-sg', 'ST-SEA');
+
+  await revService.requestReveal(rG1.id, 'rv-req');
+  assert.equal(revService.snapshot(rRoom, rHost.id).revealRequest?.requiredVotes, 2);
+
+  const { player: rNew } = await revService.join(rRoom.code, '新成员R', 'rv-new');
+  assert.equal(revService.snapshot(rRoom, rNew.id).revealRequest?.requiredVotes, 3);
+
+  const rConf1 = await revService.confirmReveal(rG2.id, 'rv-c1');
+  assert.equal(rConf1.approved, false, '在线增至 4 人后 2 票不应直接通过揭晓投票');
+  await revService.rejectReveal(rNew.id, 'rv-new-rej');
+  assert.deepEqual(rRoom.revealRequest?.rejectedIds, [rNew.id]);
+  await revService.rejectReveal(rHost.id, 'rv-host-rej');
+  assert.equal(rRoom.revealRequest, null, '4 人中 2 人反对应取消揭晓投票');
+
+  await revService.requestReveal(rG1.id, 'rv-req-2');
+  await revService.confirmReveal(rG2.id, 'rv-c2');
+  const rConfFinal = await revService.confirmReveal(rNew.id, 'rv-new-conf');
+  assert.equal(rConfFinal.approved, true);
+  assert.equal(rRoom.phase, 'result');
+  assert.equal(rRoom.result?.rows.find((row) => row.playerId === rNew.id)?.status, 'missing');
+
+  // 3. 房主异步揭晓期间新玩家加入触发 submissionFingerprint 变化，拒绝旧揭晓
+  const fpService = new RoomService(new MemoryRoomRepository(), () => 0, 'openai-compatible');
+  const { room: fpRoom, player: fpHost } = await fpService.create('房主', 'fpj-h');
+  const fpGuest = (await fpService.join(fpRoom.code, '访客', 'fpj-g')).player;
+  await fpService.startGame(fpHost.id, 'fpj-sg', 'ST-SEA');
+  await fpService.lockSubmission(fpHost.id, 'fpj-lh', perfectDraft);
+  await fpService.lockSubmission(fpGuest.id, 'fpj-lg', perfectDraft);
+  const prepared = fpService.prepareRevealEvaluations(fpHost.id, 'fpj-h');
+
+  const { player: fpLate } = await fpService.join(fpRoom.code, '迟到玩家', 'fpj-late');
+  await assert.rejects(
+    fpService.reveal(
+      fpHost.id,
+      'fpj-rev-stale',
+      { [fpHost.id]: { matchedIds: ['F1', 'F2', 'C1', 'R1', 'F3'] } },
+      {
+        connectionId: 'fpj-h',
+        expectedRoundId: prepared.roundId,
+        expectedSubmissionFingerprint: prepared.submissionFingerprint,
+      },
+    ),
+    (error: unknown) => error instanceof DomainError && error.code === 'SUBMISSIONS_CHANGED',
+  );
+  assert.equal(fpRoom.phase, 'game');
+
+  const latest = fpService.prepareRevealEvaluations(fpHost.id, 'fpj-h');
+  await fpService.reveal(fpHost.id, 'fpj-rev-ok', undefined, {
+    connectionId: 'fpj-h',
+    expectedRoundId: latest.roundId,
+    expectedSubmissionFingerprint: latest.submissionFingerprint,
+  });
+  assert.equal(fpRoom.phase, 'result');
+  assert.equal(fpRoom.result?.rows.find((row) => row.playerId === fpLate.id)?.status, 'missing');
+});
+
+test('result 阶段允许新玩家加入：不修改当轮 result.rows，累计积分可见，再来一局后共同进入 lobby', async () => {
+  const service = new RoomService(new MemoryRoomRepository(), () => 0);
+  const { room, player: host } = await service.create('房主', 'resj-h');
+  const { player: guest } = await service.join(room.code, '访客', 'resj-g');
+  await service.startGame(host.id, 'resj-sg', 'ST-SEA');
+  await service.lockSubmission(host.id, 'resj-lh', perfectDraft);
+  await service.skipSubmission(guest.id, 'resj-sg-skip');
+  await service.reveal(host.id, 'resj-rev');
+
+  const rowsBefore = room.result?.rows.map((row) => row.playerId);
+  const { player: late } = await service.join(room.code, '结算新客', 'resj-late');
+  assert.equal(room.submissions[late.id], undefined);
+  assert.deepEqual(room.result?.rows.map((row) => row.playerId), rowsBefore);
+
+  const lateSnap = service.snapshot(room, late.id);
+  assert.equal(lateSnap.phase, 'result');
+  assert.equal(lateSnap.roomScores[host.id], 1);
+  assert.equal(lateSnap.result?.rows?.some((row) => row.playerId === late.id), false);
+  assert.ok(lateSnap.timeline.some((event) => event.type === 'system' && event.text === '结算新客 加入了会话。'));
+
+  await service.again(host.id, 'resj-again');
+  const lobbySnap = service.snapshot(room, late.id);
+  assert.equal(lobbySnap.phase, 'lobby');
+  assert.equal(lobbySnap.players.length, 3);
+  assert.equal(lobbySnap.players.every((player) => player.ready), true);
+  assert.equal(lobbySnap.roomScores[host.id], 1);
 });

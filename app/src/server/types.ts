@@ -30,6 +30,13 @@ export interface HintRequestInternal {
   status?: 'voting' | 'generating';
 }
 
+export interface RevealRequestInternal {
+  requesterId: string;
+  confirmedIds: string[];
+  rejectedIds?: string[];
+  status?: 'voting' | 'revealing';
+}
+
 export interface PlayerInternal extends PlayerView {
   tokenHash: string;
   connectionId?: string;
@@ -80,6 +87,7 @@ export interface RoomInternal {
   guideStates: Record<string, GuideStateInternal>;
   validAnswerCount: number;
   hintRequest: HintRequestInternal | null;
+  revealRequest: RevealRequestInternal | null;
   updatedAt: number;
   expiresAt: number;
 }

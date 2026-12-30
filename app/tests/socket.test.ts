@@ -549,3 +549,367 @@ test('并发安全：语义评分中重交答案拒绝套用旧评分；复核�
   assert.equal(uncaught.length, 0);
   assert.equal(application.rooms.getRoom(created.roomCode)?.phase, 'lobby');
 });
+
+test('clue:pin 实时广播与 clue:add 去重自动固定广播', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'soup-socket-clue-pin-'));
+  const prevAccess = process.env.ACCESS_CODE;
+  process.env.ACCESS_CODE = '';
+
+  const { createApplication } = await import('../src/server/app');
+  const application = await createApplication({ clientMode: 'none', databasePath: join(directory, 'clue-pin.sqlite') });
+  await new Promise<void>((resolve) => application.httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const address = application.httpServer.address();
+  assert.ok(address && typeof address === 'object');
+  const url = `http://127.0.0.1:${address.port}`;
+  let host: Socket | undefined;
+  let guest: Socket | undefined;
+
+  t.after(async () => {
+    host?.disconnect();
+    guest?.disconnect();
+    await application.close();
+    if (prevAccess === undefined) delete process.env.ACCESS_CODE; else process.env.ACCESS_CODE = prevAccess;
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  host = io(url, { transports: ['websocket'] });
+  guest = io(url, { transports: ['websocket'] });
+  await Promise.all([waitConnect(host), waitConnect(guest)]);
+
+  const waitSnapshot = (socket: Socket, predicate: (snapshot: RoomSnapshot) => boolean) => new Promise<RoomSnapshot>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('等待房间快照超时')), 4000);
+    const handler = (snapshot: RoomSnapshot) => {
+      if (predicate(snapshot)) {
+        clearTimeout(timer);
+        socket.off('room:snapshot', handler);
+        resolve(snapshot);
+      }
+    };
+    socket.on('room:snapshot', handler);
+  });
+
+  const created = await ack<JoinResult>(host, 'room:create', { nickname: '线索房主' });
+  const joined = await ack<JoinResult>(guest, 'room:join', { code: created.roomCode, nickname: '线索访客' });
+  await ack(host, 'lobby:start-game', { storyId: 'ST-SEA' });
+
+  // 1. 房主添加假设，默认固定给房主并广播
+  const guestSawClue = waitSnapshot(guest, (snap) => snap.clues.length === 1);
+  await ack(host, 'clue:add', { kind: 'hypothesis', category: '手法', title: '海难时吃了同伴。' });
+  const snapAfterAdd = await guestSawClue;
+  const clueId = snapAfterAdd.clues[0]!.id;
+  assert.equal(snapAfterAdd.clues[0]?.creatorId, created.playerId);
+  assert.deepEqual(snapAfterAdd.clues[0]?.pinnedBy, [created.playerId]);
+
+  // 2. 访客跨分类提交等价假设，服务端去重并自动固定访客，双方均收到广播
+  const hostSawAutoPin = waitSnapshot(host, (snap) => snap.clues[0]?.pinnedBy?.includes(joined.playerId) === true);
+  const guestSawAutoPin = waitSnapshot(guest, (snap) => snap.clues[0]?.pinnedBy?.includes(joined.playerId) === true);
+  await ack(guest, 'clue:add', { kind: 'hypothesis', category: '动机', title: '  海难时吃了同伴! ' });
+  const [hostSnapDup, guestSnapDup] = await Promise.all([hostSawAutoPin, guestSawAutoPin]);
+  assert.equal(hostSnapDup.clues.length, 1);
+  assert.equal(guestSnapDup.clues.length, 1);
+  assert.equal(hostSnapDup.clues[0]?.creatorId, created.playerId);
+  assert.deepEqual(hostSnapDup.clues[0]?.pinnedBy, [created.playerId, joined.playerId]);
+
+  // 3. 访客取消固定并实时广播；房主固定状态不受影响
+  const hostSawUnpin = waitSnapshot(host, (snap) => !snap.clues[0]?.pinnedBy?.includes(joined.playerId));
+  const guestSawUnpin = waitSnapshot(guest, (snap) => !snap.clues[0]?.pinnedBy?.includes(joined.playerId));
+  await ack(guest, 'clue:pin', { clueId, pinned: false });
+  const [hostSnapUnpin, guestSnapUnpin] = await Promise.all([hostSawUnpin, guestSawUnpin]);
+  assert.deepEqual(hostSnapUnpin.clues[0]?.pinnedBy, [created.playerId]);
+  assert.deepEqual(guestSnapUnpin.clues[0]?.pinnedBy, [created.playerId]);
+
+  // 4. 访客重新固定并实时广播
+  const hostSawRepin = waitSnapshot(host, (snap) => snap.clues[0]?.pinnedBy?.includes(joined.playerId) === true);
+  await ack(guest, 'clue:pin', { clueId, pinned: true });
+  const hostSnapRepin = await hostSawRepin;
+  assert.deepEqual(hostSnapRepin.clues[0]?.pinnedBy, [created.playerId, joined.playerId]);
+
+  // 5. 非法 UUID / 不存在的 clueId 返回预期错误码
+  await assert.rejects(
+    ack(guest, 'clue:pin', { clueId: 'not-a-uuid', pinned: true }),
+    (error: unknown) => (error as { code?: string })?.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    ack(guest, 'clue:pin', { clueId: '00000000-0000-4000-8000-000000000099', pinned: true }),
+    (error: unknown) => (error as { code?: string })?.code === 'CLUE_NOT_FOUND',
+  );
+});
+
+test('揭晓投票 Socket 链路：demo 过半揭晓与否决取消、openai-compatible 异步评分锁定与故障回退', async (t) => {
+  // Part A: demo mode (3 clients)
+  const demoDir = mkdtempSync(join(tmpdir(), 'soup-socket-reveal-demo-'));
+  const prevAccess = process.env.ACCESS_CODE;
+  const prevKey = process.env.AI_API_KEY;
+  const prevFile = process.env.AI_API_KEY_FILE;
+  const prevBase = process.env.AI_BASE_URL;
+  process.env.ACCESS_CODE = '';
+  delete process.env.AI_API_KEY;
+  delete process.env.AI_API_KEY_FILE;
+  delete process.env.AI_BASE_URL;
+
+  const { createApplication } = await import('../src/server/app');
+  const demoApp = await createApplication({ clientMode: 'none', databasePath: join(demoDir, 'demo.sqlite') });
+  await new Promise<void>((resolve) => demoApp.httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const demoAddr = demoApp.httpServer.address();
+  assert.ok(demoAddr && typeof demoAddr === 'object');
+  const demoUrl = `http://127.0.0.1:${demoAddr.port}`;
+  const demoSockets: Socket[] = [];
+
+  t.after(async () => {
+    demoSockets.forEach((s) => s.disconnect());
+    await demoApp.close();
+    if (prevAccess === undefined) delete process.env.ACCESS_CODE; else process.env.ACCESS_CODE = prevAccess;
+    if (prevKey === undefined) delete process.env.AI_API_KEY; else process.env.AI_API_KEY = prevKey;
+    if (prevFile === undefined) delete process.env.AI_API_KEY_FILE; else process.env.AI_API_KEY_FILE = prevFile;
+    if (prevBase === undefined) delete process.env.AI_BASE_URL; else process.env.AI_BASE_URL = prevBase;
+    rmSync(demoDir, { recursive: true, force: true });
+  });
+
+  const waitSnap = (socket: Socket, predicate: (snapshot: RoomSnapshot) => boolean) => new Promise<RoomSnapshot>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('等待房间快照超时')), 4000);
+    const handler = (snapshot: RoomSnapshot) => {
+      if (predicate(snapshot)) {
+        clearTimeout(timer);
+        socket.off('room:snapshot', handler);
+        resolve(snapshot);
+      }
+    };
+    socket.on('room:snapshot', handler);
+  });
+
+  const dHost = io(demoUrl, { transports: ['websocket'] });
+  const dG1 = io(demoUrl, { transports: ['websocket'] });
+  const dG2 = io(demoUrl, { transports: ['websocket'] });
+  demoSockets.push(dHost, dG1, dG2);
+  await Promise.all([waitConnect(dHost), waitConnect(dG1), waitConnect(dG2)]);
+
+  const dCreated = await ack<JoinResult>(dHost, 'room:create', { nickname: '房主' });
+  const dJ1 = await ack<JoinResult>(dG1, 'room:join', { code: dCreated.roomCode, nickname: '成员1' });
+  const dJ2 = await ack<JoinResult>(dG2, 'room:join', { code: dCreated.roomCode, nickname: '成员2' });
+  await ack(dHost, 'lobby:start-game', { storyId: 'ST-SEA' });
+
+  // 1 人发起 -> 2 人反对 => 自动取消
+  const vetoedPromise = waitSnap(dHost, (snap) => snap.revealRequest === null && snap.timeline.some((e) => e.type === 'system' && e.text.includes('未获过半同意')));
+  await ack(dG1, 'reveal:request', {});
+  await ack(dHost, 'reveal:reject', {});
+  await ack(dG2, 'reveal:reject', {});
+  const vetoedSnap = await vetoedPromise;
+  assert.equal(vetoedSnap.revealRequest, null);
+  assert.equal(vetoedSnap.phase, 'game');
+
+  // 1 人提交，另外 2 人未提交；成员1发起后房主同意 => 2/3 过半立即揭晓，未提交者记为 missing
+  await ack(dHost, 'submission:lock', { draft: { event: '多年前海难吃了同伴的肉如今味道不同愧疚', people: '', motive: '', twist: '' } });
+  const resultPromise = waitSnap(dG2, (snap) => snap.phase === 'result');
+  await ack(dG1, 'reveal:request', {});
+  await ack(dHost, 'reveal:confirm', {});
+  const resultSnap = await resultPromise;
+  assert.equal(resultSnap.revealRequest, null);
+  assert.equal(resultSnap.result?.rows?.find((r) => r.playerId === dJ1.playerId)?.status, 'missing');
+  assert.equal(resultSnap.result?.rows?.find((r) => r.playerId === dJ2.playerId)?.status, 'missing');
+  assert.equal(resultSnap.result?.rows?.find((r) => r.playerId === dCreated.playerId)?.score, 100);
+
+  // Part B: openai-compatible mode
+  const aiDir = mkdtempSync(join(tmpdir(), 'soup-socket-reveal-ai-'));
+  process.env.AI_API_KEY = 'test-only-key';
+  delete process.env.AI_API_KEY_FILE;
+  process.env.AI_BASE_URL = 'http://reveal-vote-model.test/v1';
+
+  let evalCall = 0;
+  let evalEnteredResolve!: () => void;
+  const evalEntered = new Promise<void>((resolve) => { evalEnteredResolve = resolve; });
+  let releaseEval!: () => void;
+  let aiHostPlayerId = '';
+
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    const target = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!target.startsWith('http://reveal-vote-model.test/v1')) throw new Error(`unexpected fetch: ${target}`);
+    evalCall += 1;
+    if (evalCall === 1) {
+      evalEnteredResolve();
+      await new Promise<void>((resolve) => { releaseEval = resolve; });
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              evaluations: [{ playerId: aiHostPlayerId, matchedIds: ['F1', 'F2', 'C1', 'R1', 'F3'], feedback: '异步投票语义评分生效。' }],
+            }),
+          },
+        }],
+      }), { status: 200 });
+    }
+    return new Response('ai down', { status: 500 });
+  });
+
+  const aiApp = await createApplication({ clientMode: 'none', databasePath: join(aiDir, 'ai.sqlite') });
+  await new Promise<void>((resolve) => aiApp.httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const aiAddr = aiApp.httpServer.address();
+  assert.ok(aiAddr && typeof aiAddr === 'object');
+  const aiUrl = `http://127.0.0.1:${aiAddr.port}`;
+  const aiSockets: Socket[] = [];
+
+  t.after(async () => {
+    aiSockets.forEach((s) => s.disconnect());
+    await aiApp.close();
+    fetchMock.mock.restore();
+    rmSync(aiDir, { recursive: true, force: true });
+  });
+
+  const aHost = io(aiUrl, { transports: ['websocket'] });
+  const aGuest = io(aiUrl, { transports: ['websocket'] });
+  aiSockets.push(aHost, aGuest);
+  await Promise.all([waitConnect(aHost), waitConnect(aGuest)]);
+
+  const aCreated = await ack<JoinResult>(aHost, 'room:create', { nickname: 'AI房主' });
+  aiHostPlayerId = aCreated.playerId;
+  await ack<JoinResult>(aGuest, 'room:join', { code: aCreated.roomCode, nickname: 'AI访客' });
+  await ack(aHost, 'lobby:start-game', { storyId: 'ST-SEA' });
+  await ack(aHost, 'submission:lock', { draft: { event: '船难后误食伙伴躯体察觉汤味不同', people: '', motive: '', twist: '' } });
+
+  const revealingSnapPromise = waitSnap(aHost, (snap) => snap.revealRequest?.status === 'revealing');
+  await ack(aGuest, 'reveal:request', {});
+  await ack(aHost, 'reveal:confirm', {});
+  const revealingSnap = await revealingSnapPromise;
+  assert.equal(revealingSnap.revealRequest?.status, 'revealing');
+
+  await evalEntered;
+  // 评分期间禁止修改答案、重复揭晓或取消投票
+  await assert.rejects(
+    ack(aHost, 'submission:lock', { draft: { event: '试图篡改答案', people: '', motive: '', twist: '' } }),
+    (error: unknown) => (error as { code?: string })?.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    ack(aGuest, 'submission:save', { draft: { event: '试图保存', people: '', motive: '', twist: '' } }),
+    (error: unknown) => (error as { code?: string })?.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    ack(aGuest, 'submission:skip', {}),
+    (error: unknown) => (error as { code?: string })?.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    ack(aHost, 'result:reveal', {}),
+    (error: unknown) => (error as { code?: string })?.code === 'REVEAL_IN_PROGRESS',
+  );
+  await assert.rejects(
+    ack(aHost, 'reveal:cancel', {}),
+    (error: unknown) => (error as { code?: string })?.code === 'REVEAL_IN_PROGRESS',
+  );
+
+  const aiResult1Promise = waitSnap(aHost, (snap) => snap.phase === 'result');
+  releaseEval();
+  const aiResult1 = await aiResult1Promise;
+  assert.equal(aiResult1.revealRequest, null);
+  assert.equal(aiResult1.result?.rows?.find((r) => r.playerId === aiHostPlayerId)?.feedback, '异步投票语义评分生效。');
+  assert.equal(aiResult1.result?.rows?.find((r) => r.playerId === aiHostPlayerId)?.score, 100);
+
+  // AI 评分 500 故障时自动回退本地评分并正常完成揭晓，不卡死在 revealing
+  await ack(aHost, 'room:again', {});
+  await ack(aHost, 'lobby:start-game', { storyId: 'ST-SEA' });
+  await ack(aHost, 'submission:lock', { draft: { event: '他并未遭遇海难，没有同伴，也没吃过人肉，没发现味道不同，更没有愧疚。', people: '', motive: '', twist: '' } });
+  const aiResult2Promise = waitSnap(aHost, (snap) => snap.phase === 'result');
+  await ack(aGuest, 'reveal:request', {});
+  await ack(aHost, 'reveal:confirm', {});
+  const aiResult2 = await aiResult2Promise;
+  assert.equal(aiResult2.revealRequest, null);
+  const hostRow2 = aiResult2.result?.rows?.find((r) => r.playerId === aiHostPlayerId);
+  assert.equal(hostRow2?.contentScore, 0);
+  assert.equal(hostRow2?.feedback, undefined);
+});
+
+test('game 阶段第 3 名客户端通过 room:join 实时加入并同步广播、提问、提交与揭晓', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'soup-socket-midjoin-'));
+  const prevAccess = process.env.ACCESS_CODE;
+  const prevKey = process.env.AI_API_KEY;
+  const prevFile = process.env.AI_API_KEY_FILE;
+  const prevBase = process.env.AI_BASE_URL;
+  process.env.ACCESS_CODE = '';
+  delete process.env.AI_API_KEY;
+  delete process.env.AI_API_KEY_FILE;
+  delete process.env.AI_BASE_URL;
+
+  const { createApplication } = await import('../src/server/app');
+  const application = await createApplication({ clientMode: 'none', databasePath: join(directory, 'midjoin.sqlite') });
+  await new Promise<void>((resolve) => application.httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const address = application.httpServer.address();
+  assert.ok(address && typeof address === 'object');
+  const url = `http://127.0.0.1:${address.port}`;
+  let host: Socket | undefined;
+  let guest: Socket | undefined;
+  let late: Socket | undefined;
+
+  t.after(async () => {
+    host?.disconnect();
+    guest?.disconnect();
+    late?.disconnect();
+    await application.close();
+    if (prevAccess === undefined) delete process.env.ACCESS_CODE; else process.env.ACCESS_CODE = prevAccess;
+    if (prevKey === undefined) delete process.env.AI_API_KEY; else process.env.AI_API_KEY = prevKey;
+    if (prevFile === undefined) delete process.env.AI_API_KEY_FILE; else process.env.AI_API_KEY_FILE = prevFile;
+    if (prevBase === undefined) delete process.env.AI_BASE_URL; else process.env.AI_BASE_URL = prevBase;
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const waitSnap = (socket: Socket, predicate: (snapshot: RoomSnapshot) => boolean) => new Promise<RoomSnapshot>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('等待房间快照超时')), 4000);
+    const handler = (snapshot: RoomSnapshot) => {
+      if (predicate(snapshot)) {
+        clearTimeout(timer);
+        socket.off('room:snapshot', handler);
+        resolve(snapshot);
+      }
+    };
+    socket.on('room:snapshot', handler);
+  });
+
+  host = io(url, { transports: ['websocket'] });
+  guest = io(url, { transports: ['websocket'] });
+  late = io(url, { transports: ['websocket'] });
+  await Promise.all([waitConnect(host), waitConnect(guest), waitConnect(late)]);
+
+  const created = await ack<JoinResult>(host, 'room:create', { nickname: '房主' });
+  await ack<JoinResult>(guest, 'room:join', { code: created.roomCode, nickname: '访客' });
+  await ack(host, 'lobby:start-game', { storyId: 'ST-SEA' });
+
+  const answeredPromise = waitSnap(host, (snap) => snap.timeline.some((event) => event.type === 'answer'));
+  await ack(host, 'question:ask', { text: '多年前有海难吗？' });
+  await answeredPromise;
+
+  const hostSawJoin = waitSnap(host, (snap) => snap.players.length === 3);
+  const guestSawJoin = waitSnap(guest, (snap) => snap.players.length === 3);
+  const lateJoined = await ack<JoinResult>(late, 'room:join', { code: created.roomCode, nickname: '迟到队友' });
+  const [hostSnap, guestSnap] = await Promise.all([hostSawJoin, guestSawJoin]);
+
+  assert.equal(lateJoined.snapshot.phase, 'game');
+  assert.equal(lateJoined.snapshot.lockedStory?.storyId, 'ST-SEA');
+  assert.equal(lateJoined.snapshot.mySubmission.status, 'draft');
+  assert.equal(lateJoined.snapshot.mySubmission.submitCount, 0);
+  assert.ok(lateJoined.snapshot.timeline.some((event) => event.type === 'question' && event.text === '多年前有海难吗？'));
+  assert.ok(lateJoined.snapshot.timeline.some((event) => event.type === 'answer'));
+  assert.ok(lateJoined.snapshot.timeline.some((event) => event.type === 'system' && event.text === '迟到队友 加入了会话。'));
+  assert.ok(hostSnap.timeline.some((event) => event.type === 'system' && event.text === '迟到队友 加入了会话。'));
+  assert.ok(guestSnap.timeline.some((event) => event.type === 'system' && event.text === '迟到队友 加入了会话。'));
+
+  const lateAnsweredPromise = waitSnap(late, (snap) => snap.timeline.filter((event) => event.type === 'answer').length === 2);
+  await ack(late, 'question:ask', { text: '当时有同伴吗？' });
+  await lateAnsweredPromise;
+
+  await ack(late, 'submission:lock', {
+    draft: {
+      event: '多年前海难中同伴让他吃下同伴的肉，如今真正的汤味道不同',
+      people: '男子与同伴',
+      motive: '愧疚',
+      twist: '当年吃的是人肉，味道不一样',
+    },
+  });
+  await ack(host, 'submission:lock', { draft: { event: '没猜出来', people: '', motive: '', twist: '' } });
+  await ack(guest, 'submission:skip', {});
+
+  const resultPromise = waitSnap(late, (snap) => snap.phase === 'result');
+  await ack(host, 'result:reveal', {});
+  const resultSnap = await resultPromise;
+  const lateRow = resultSnap.result?.rows?.find((row) => row.playerId === lateJoined.playerId);
+  assert.ok(lateRow);
+  assert.equal(lateRow.status, 'locked');
+  assert.equal(lateRow.questionsAtSubmit, 2);
+  assert.equal(lateRow.score, 100);
+  assert.deepEqual(resultSnap.result?.winnerIds, [lateJoined.playerId]);
+});

@@ -4,6 +4,8 @@ import {
   HINT_FOCUS_OPTIONS,
   HINT_LEVEL_META,
   PLAYER_COLORS,
+  normalizeClueTitle,
+  normalizeFactClueKey,
   type ClueCategory,
   type ClueView,
   type ColorId,
@@ -129,6 +131,9 @@ export class RoomService {
     private readonly ttlMs = DEFAULT_TTL,
   ) {
     for (const room of repository.list()) {
+      if (room.revealRequest?.status === 'revealing') {
+        room.revealRequest = null;
+      }
       this.liveRooms.set(room.code, room);
       for (const player of room.players) {
         player.online = false;
@@ -177,6 +182,9 @@ export class RoomService {
       if (room) {
         if (room.hintRequest?.status === 'generating') {
           room.hintRequest = null;
+        }
+        if (room.revealRequest?.status === 'revealing') {
+          room.revealRequest = null;
         }
         this.liveRooms.set(normalized, room);
       }
@@ -302,7 +310,7 @@ export class RoomService {
       code, phase: 'lobby', lobbyStage: 'nominate', players: [player], candidates: [], votes: {},
       lockedStory: null, roundId: null, timeline: [], clues: [], submissions: {}, result: null, roomScores: {}, playedStoryIds: [], seq: 1,
       questionSequence: 0, commandResults: new Map(), decisions: {}, guideStates: {}, validAnswerCount: 0,
-      hintRequest: null, updatedAt: now, expiresAt: now + this.ttlMs,
+      hintRequest: null, revealRequest: null, updatedAt: now, expiresAt: now + this.ttlMs,
     };
     this.repository.save(room);
     this.liveRooms.set(code, room);
@@ -318,8 +326,15 @@ export class RoomService {
     try {
       return await this.enqueue(room.code, () => {
         assertDomain(!this.findOnlineByConnection(connectionId), 'ALREADY_IN_ROOM', '当前连接已在房间中');
-        assertDomain(room.phase === 'lobby', 'GAME_STARTED', '对局已经开始，新玩家不能进入');
-        const staleOffline = room.players.filter((item) => !item.online && !item.isHost && item.nickname === nickname);
+        assertDomain(room.phase !== 'dissolved', 'ROOM_DISSOLVED', '房间已经解散');
+        assertDomain(
+          !(room.phase === 'game' && room.revealRequest?.status === 'revealing'),
+          'REVEAL_IN_PROGRESS',
+          '正在评分并揭晓真相，请稍候再加入',
+        );
+        const staleOffline = room.phase === 'lobby'
+          ? room.players.filter((item) => !item.online && !item.isHost && item.nickname === nickname)
+          : [];
         const staleIds = new Set(staleOffline.map((item) => item.id));
         const activePlayers = staleIds.size > 0
           ? room.players.filter((item) => !staleIds.has(item.id))
@@ -355,6 +370,10 @@ export class RoomService {
             delete room.roomScores[staleId];
           }
         }
+        const shouldInitSubmission = room.phase === 'game';
+        if (shouldInitSubmission) {
+          room.submissions[player.id] = { status: 'draft', draft: { ...EMPTY_DRAFT }, submitCount: 0 };
+        }
         room.players.push(player);
         this.playerRooms.set(player.id, room.code);
         this.system(room, `${player.nickname} 加入了会话。`);
@@ -365,6 +384,7 @@ export class RoomService {
           room.candidates = prevCandidates;
           room.votes = prevVotes;
           room.roomScores = prevRoomScores;
+          if (shouldInitSubmission) delete room.submissions[player.id];
           this.playerRooms.delete(player.id);
           room.timeline.length = prevTimelineLength;
           room.seq = prevSeq;
@@ -624,6 +644,7 @@ export class RoomService {
       room.guideStates = Object.fromEntries(selected.milestones.map((milestone) => [milestone.milestoneId, { milestoneId: milestone.milestoneId, autoPushed: false, lastAutoAnswerCount: 0 }]));
       room.validAnswerCount = 0;
       room.hintRequest = null;
+      room.revealRequest = null;
       room.submissions = Object.fromEntries(room.players.map((player) => [player.id, { status: 'draft', draft: { ...EMPTY_DRAFT }, submitCount: 0 }]));
       this.touch(room);
     });
@@ -1076,28 +1097,72 @@ export class RoomService {
       let title = cleanText(input.title, 120, '线索标题');
       const categories: ClueCategory[] = ['人物', '时间', '地点', '动机', '手法', '其他'];
       assertDomain(categories.includes(input.category), 'INVALID_CATEGORY', '请选择有效的线索分类');
+      let duplicate: ClueView | undefined;
       if (input.kind === 'fact') {
         assertDomain(input.sourceQuestionId, 'SOURCE_REQUIRED', '已确认线索必须关联一条公开回答');
         const answer = room.timeline.find((event): event is AnswerEvent => event.type === 'answer' && event.questionId === input.sourceQuestionId);
         assertDomain(answer, 'ANSWER_NOT_FOUND', '没有找到来源回答');
         const effectiveType = room.decisions[input.sourceQuestionId]?.answerType ?? answer.answerType;
         assertDomain(['yes', 'no', 'both'].includes(effectiveType), 'INVALID_FACT_SOURCE', '这条回答不能整理为已确认事实');
-        if (room.clues.some((clue) => clue.kind === 'fact' && clue.sourceQuestionId === input.sourceQuestionId)) {
-          return;
+        duplicate = room.clues.find((clue) => clue.kind === 'fact' && clue.sourceQuestionId === input.sourceQuestionId);
+        if (!duplicate) {
+          const effectiveText = ANSWER_TEXT[effectiveType];
+          const wasCorrected = effectiveType !== answer.answerType;
+          title = this.syncFactClueTitle(title, answer.number, effectiveText, wasCorrected);
+          const factKey = normalizeFactClueKey(title);
+          if (factKey) {
+            duplicate = room.clues.find((clue) => clue.kind === 'fact' && normalizeFactClueKey(clue.title) === factKey);
+          }
         }
-        const effectiveText = ANSWER_TEXT[effectiveType];
-        const wasCorrected = effectiveType !== answer.answerType;
-        title = this.syncFactClueTitle(title, answer.number, effectiveText, wasCorrected);
+      } else {
+        const hypothesisKey = normalizeClueTitle(title);
+        if (hypothesisKey) {
+          duplicate = room.clues.find((clue) => clue.kind === 'hypothesis' && normalizeClueTitle(clue.title) === hypothesisKey);
+        }
       }
-      const clue: ClueView = { id: randomUUID(), kind: input.kind, category: input.category, title, sourceQuestionId: input.sourceQuestionId, creatorId: playerId };
+      if (duplicate) {
+        const pinnedBy = duplicate.pinnedBy ?? [];
+        if (!pinnedBy.includes(playerId)) {
+          duplicate.pinnedBy = [...pinnedBy, playerId];
+          this.touch(room);
+        }
+        return;
+      }
+      const clue: ClueView = {
+        id: randomUUID(),
+        kind: input.kind,
+        category: input.category,
+        title,
+        sourceQuestionId: input.sourceQuestionId,
+        creatorId: playerId,
+        pinnedBy: [playerId],
+      };
       room.clues.push(clue);
       this.touch(room);
+    });
+  }
+
+  setCluePin(playerId: string, commandId: string | undefined, input: { clueId: string; pinned: boolean }): Promise<void> {
+    return this.mutate(playerId, commandId, (room) => {
+      assertDomain(room.phase === 'game', 'GAME_ONLY', '对局开始后才可以固定线索');
+      const clue = room.clues.find((item) => item.id === input.clueId);
+      assertDomain(clue, 'CLUE_NOT_FOUND', '没有找到这条线索');
+      const current = clue.pinnedBy ?? [];
+      const exists = current.includes(playerId);
+      if (input.pinned && !exists) {
+        clue.pinnedBy = [...current, playerId];
+        this.touch(room);
+      } else if (!input.pinned && exists) {
+        clue.pinnedBy = current.filter((id) => id !== playerId);
+        this.touch(room);
+      }
     });
   }
 
   saveDraft(playerId: string, commandId: string | undefined, draftInput: FinalDraft): Promise<void> {
     return this.mutate(playerId, commandId, (room) => {
       assertDomain(room.phase === 'game', 'GAME_ONLY', '当前不能保存最终还原');
+      assertDomain(room.revealRequest?.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，无法修改答案');
       const submission = room.submissions[playerId];
       assertDomain(submission && submission.status !== 'locked' && submission.status !== 'skip', 'SUBMISSION_LOCKED', '你的提交已经锁定');
       submission.draft = cleanDraft(draftInput);
@@ -1109,6 +1174,7 @@ export class RoomService {
   lockSubmission(playerId: string, commandId: string | undefined, draftInput: FinalDraft): Promise<void> {
     return this.mutate(playerId, commandId, (room) => {
       assertDomain(room.phase === 'game', 'GAME_ONLY', '当前不能提交最终还原');
+      assertDomain(room.revealRequest?.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，无法修改答案');
       const submission = room.submissions[playerId];
       assertDomain(submission, 'SUBMISSION_NOT_FOUND', '提交状态不存在');
       const draft = cleanDraft(draftInput);
@@ -1135,6 +1201,7 @@ export class RoomService {
   skipSubmission(playerId: string, commandId?: string): Promise<void> {
     return this.mutate(playerId, commandId, (room) => {
       assertDomain(room.phase === 'game', 'GAME_ONLY', '当前不能选择不提交');
+      assertDomain(room.revealRequest?.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，无法修改答案');
       const submission = room.submissions[playerId];
       assertDomain(submission && submission.status !== 'locked', 'SUBMISSION_LOCKED', '你的提交已经锁定');
       submission.status = 'skip';
@@ -1143,23 +1210,40 @@ export class RoomService {
     });
   }
 
-  prepareRevealEvaluations(playerId: string, connectionId?: string): {
+  private revealRequiredCount(room: RoomInternal): number {
+    const onlineCount = this.onlinePlayers(room).length;
+    if (onlineCount <= 0) return 0;
+    return Math.floor(onlineCount / 2) + 1;
+  }
+
+  private canHostRevealRoom(room: RoomInternal): boolean {
+    const online = this.onlinePlayers(room);
+    if (online.length <= 0) return false;
+    const lockedCount = online.filter((player) => room.submissions[player.id]?.status === 'locked').length;
+    const required = Math.floor(online.length / 2) + 1;
+    if (lockedCount >= required) return true;
+    return online.every((player) => ['locked', 'skip'].includes(room.submissions[player.id]?.status ?? 'draft'));
+  }
+
+  private normalizeRevealRequest(request: NonNullable<RoomInternal['revealRequest']>) {
+    const confirmed = Array.from(new Set([request.requesterId, ...request.confirmedIds]));
+    const rejected = Array.from(new Set((request.rejectedIds ?? []).filter((id) => !confirmed.includes(id))));
+    const status = request.status ?? 'voting';
+    return {
+      ...request,
+      confirmedIds: confirmed,
+      rejectedIds: rejected,
+      status,
+    };
+  }
+
+  private collectRevealEvaluationWork(room: RoomInternal): {
     code: string;
     roundId: string | null;
     submissionFingerprint: string;
     story: StoryDefinition;
     submissions: Array<{ playerId: string; draft: FinalDraft }>;
   } {
-    if (connectionId) this.assertConnectionOwner(playerId, connectionId);
-    const room = this.roomForPlayer(playerId);
-    this.assertCanReveal(room, playerId);
-    assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不能揭晓结果');
-    const online = this.onlinePlayers(room);
-    assertDomain(
-      online.every((player) => ['locked', 'skip'].includes(room.submissions[player.id]?.status ?? 'draft')),
-      'SUBMISSIONS_PENDING',
-      '仍有在线玩家没有锁定提交或选择不提交',
-    );
     const story = room.lockedStory as StoryDefinition;
     const submissions = room.players
       .filter((player) => room.submissions[player.id]?.status === 'locked')
@@ -1176,6 +1260,366 @@ export class RoomService {
     };
   }
 
+  requestReveal(
+    playerId: string,
+    commandId?: string,
+    options?: { deferReveal?: boolean },
+  ): Promise<{ code: string; approved: boolean; roundId: string | null }> {
+    return this.mutate(playerId, commandId, (room, player) => {
+      assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不能发起揭晓投票');
+      assertDomain(player.online, 'PLAYER_OFFLINE', '离线玩家不能发起揭晓投票');
+      if (room.revealRequest) {
+        if (room.revealRequest.status === 'revealing') {
+          throw new DomainError('REVEAL_IN_PROGRESS', '正在评分并揭晓真相，请稍候');
+        }
+        throw new DomainError('REVEAL_REQUEST_EXISTS', '已有一条进行中的揭晓投票');
+      }
+      const requiredVotes = this.revealRequiredCount(room);
+      assertDomain(requiredVotes > 0, 'NO_ONLINE_PLAYERS', '当前没有在线成员');
+
+      if (requiredVotes <= 1) {
+        if (options?.deferReveal) {
+          room.revealRequest = {
+            requesterId: playerId,
+            confirmedIds: [playerId],
+            rejectedIds: [],
+            status: 'revealing',
+          };
+          this.touch(room);
+        } else {
+          this.finalizeReveal(room, undefined);
+        }
+        return { code: room.code, approved: true, roundId: room.roundId ?? null };
+      }
+
+      room.revealRequest = {
+        requesterId: playerId,
+        confirmedIds: [playerId],
+        rejectedIds: [],
+        status: 'voting',
+      };
+      this.system(room, `${player.nickname} 发起了揭晓真相投票（需 ${requiredVotes} 名在线成员同意，未提交成员记为缺交）。`);
+      return { code: room.code, approved: false, roundId: room.roundId ?? null };
+    });
+  }
+
+  confirmReveal(
+    playerId: string,
+    commandId?: string,
+    options?: { deferReveal?: boolean },
+  ): Promise<{ code: string; approved: boolean; roundId: string | null }> {
+    return this.mutate(playerId, commandId, (room, player) => {
+      assertDomain(room.phase === 'game' && room.lockedStory && room.revealRequest, 'NO_REVEAL_REQUEST', '当前没有进行中的揭晓投票');
+      assertDomain(player.online, 'PLAYER_OFFLINE', '离线玩家不能参与揭晓投票');
+      const request = this.normalizeRevealRequest(room.revealRequest);
+      assertDomain(request.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，请稍候');
+      assertDomain(request.requesterId !== playerId, 'OTHER_PLAYER_REQUIRED', '需要其他在线成员同意');
+      assertDomain(!request.confirmedIds.includes(playerId), 'ALREADY_CONFIRMED', '你已同意揭晓真相');
+
+      const confirmedIds = [...request.confirmedIds, playerId];
+      const rejectedIds = request.rejectedIds.filter((id) => id !== playerId);
+      const onlineIds = new Set(this.onlinePlayers(room).map((member) => member.id));
+      const onlineConfirmed = confirmedIds.filter((id) => onlineIds.has(id)).length;
+      const requiredVotes = this.revealRequiredCount(room);
+      assertDomain(requiredVotes > 0, 'NO_ONLINE_PLAYERS', '当前没有在线成员');
+
+      if (onlineConfirmed >= requiredVotes) {
+        if (options?.deferReveal) {
+          room.revealRequest = {
+            ...request,
+            confirmedIds,
+            rejectedIds,
+            status: 'revealing',
+          };
+          this.touch(room);
+        } else {
+          this.finalizeReveal(room, undefined);
+        }
+        return { code: room.code, approved: true, roundId: room.roundId ?? null };
+      }
+
+      room.revealRequest = {
+        ...request,
+        confirmedIds,
+        rejectedIds,
+        status: 'voting',
+      };
+      this.touch(room);
+      return { code: room.code, approved: false, roundId: room.roundId ?? null };
+    });
+  }
+
+  rejectReveal(playerId: string, commandId?: string): Promise<void> {
+    return this.mutate(playerId, commandId, (room, player) => {
+      assertDomain(room.phase === 'game' && room.lockedStory && room.revealRequest, 'NO_REVEAL_REQUEST', '当前没有进行中的揭晓投票');
+      assertDomain(player.online, 'PLAYER_OFFLINE', '离线玩家不能参与揭晓投票');
+      const request = this.normalizeRevealRequest(room.revealRequest);
+      assertDomain(request.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，请稍候');
+      assertDomain(request.requesterId !== playerId, 'REQUESTER_USE_CANCEL', '发起人可直接取消揭晓投票');
+      assertDomain(!request.rejectedIds.includes(playerId), 'ALREADY_REJECTED', '你已反对揭晓真相');
+
+      const confirmedIds = request.confirmedIds.filter((id) => id !== playerId);
+      const rejectedIds = [...request.rejectedIds, playerId];
+      const onlineIds = new Set(this.onlinePlayers(room).map((member) => member.id));
+      const onlineCount = onlineIds.size;
+      const onlineRejected = rejectedIds.filter((id) => onlineIds.has(id)).length;
+      const requiredVotes = this.revealRequiredCount(room);
+
+      if (onlineCount - onlineRejected < requiredVotes) {
+        room.revealRequest = null;
+        this.system(room, '揭晓投票未获过半同意，已取消。');
+        return;
+      }
+
+      room.revealRequest = {
+        ...request,
+        confirmedIds,
+        rejectedIds,
+        status: 'voting',
+      };
+      this.touch(room);
+    });
+  }
+
+  cancelReveal(playerId: string, commandId?: string): Promise<void> {
+    return this.mutate(playerId, commandId, (room, player) => {
+      assertDomain(room.phase === 'game' && room.revealRequest, 'NO_REVEAL_REQUEST', '当前没有进行中的揭晓投票');
+      const request = this.normalizeRevealRequest(room.revealRequest);
+      assertDomain(request.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，无法取消');
+      assertDomain(request.requesterId === playerId || player.isHost, 'NOT_ALLOWED', '只有发起人或房主可以取消');
+      room.revealRequest = null;
+      this.system(room, `${player.nickname} 取消了揭晓投票。`);
+    });
+  }
+
+  revealVoteWork(code: string, expectedRoundId?: string | null): {
+    code: string;
+    roundId: string | null;
+    submissionFingerprint: string;
+    story: StoryDefinition;
+    submissions: Array<{ playerId: string; draft: FinalDraft }>;
+  } {
+    const room = this.requireRoom(code);
+    assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不在对局阶段');
+    if (expectedRoundId !== undefined && (room.roundId ?? null) !== expectedRoundId) {
+      throw new DomainError('ROUND_CHANGED', '当前轮次已变更');
+    }
+    assertDomain(room.revealRequest && room.revealRequest.status === 'revealing', 'NO_REVEAL_REQUEST', '当前没有待结算的揭晓投票');
+    return this.collectRevealEvaluationWork(room);
+  }
+
+  completeRevealVote(
+    code: string,
+    semanticEvaluations?: Record<string, SemanticEvaluation>,
+    expectedRoundId?: string | null,
+  ): Promise<void> {
+    const room = this.requireRoom(code);
+    return this.enqueue(code, () => {
+      if (room.phase !== 'game' || !room.lockedStory) return;
+      if (expectedRoundId !== undefined && (room.roundId ?? null) !== expectedRoundId) return;
+      if (!room.revealRequest || room.revealRequest.status !== 'revealing') return;
+      this.finalizeReveal(room, semanticEvaluations);
+      this.repository.save(room);
+    });
+  }
+
+  prepareRevealEvaluations(playerId: string, connectionId?: string): {
+    code: string;
+    roundId: string | null;
+    submissionFingerprint: string;
+    story: StoryDefinition;
+    submissions: Array<{ playerId: string; draft: FinalDraft }>;
+  } {
+    if (connectionId) this.assertConnectionOwner(playerId, connectionId);
+    const room = this.roomForPlayer(playerId);
+    this.assertCanReveal(room, playerId);
+    assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不能揭晓结果');
+    assertDomain(room.revealRequest?.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，请稍候');
+    assertDomain(
+      this.canHostRevealRoom(room),
+      'SUBMISSIONS_PENDING',
+      '已提交答案人数未超过半数，且仍有在线玩家未完成提交或跳过',
+    );
+    return this.collectRevealEvaluationWork(room);
+  }
+
+  private finalizeReveal(
+    room: RoomInternal,
+    semanticEvaluations?: Record<string, SemanticEvaluation>,
+  ): void {
+    for (const player of room.players) {
+      const submission = room.submissions[player.id];
+      if (submission && !['locked', 'skip'].includes(submission.status)) submission.status = 'missing';
+    }
+    const story = room.lockedStory as StoryDefinition;
+    const allowedRubricIds = new Set(story.rubric.map((item) => item.id));
+    const hintCount = room.timeline.filter((event) => event.type === 'hint').length;
+    const { contributions, keyMoments, totalQuestions } = analyzeRoundProcess(room);
+
+    const lockedPlayers = room.players.filter((player) => room.submissions[player.id]?.status === 'locked');
+    const maxQuestionsAtSubmit = lockedPlayers.reduce(
+      (max, player) => Math.max(max, room.submissions[player.id]?.questionsAtSubmit ?? 0),
+      0,
+    );
+
+    const rows: ResultRow[] = room.players.slice().sort((a, b) => a.seat - b.seat).map((player) => {
+      const submission = room.submissions[player.id];
+      assertDomain(submission, 'SUBMISSION_NOT_FOUND', '提交状态不完整');
+      const contribution = contributions[player.id];
+      if (submission.status === 'locked') {
+        const semantic = semanticEvaluations?.[player.id];
+        const hasItemStatuses = Boolean(semantic?.itemStatuses && Object.keys(semantic.itemStatuses).length > 0);
+        const hasValidSemantic = Boolean(semantic && (hasItemStatuses || Array.isArray(semantic.matchedIds)));
+        const base = hasItemStatuses
+          ? scoreFromItemStatuses(
+            story,
+            Object.fromEntries(
+              Object.entries(semantic!.itemStatuses!).filter(([id]) => allowedRubricIds.has(id)),
+            ),
+          )
+          : hasValidSemantic
+            ? scoreFromMatchedIds(
+              story,
+              semantic!.matchedIds.filter((id) => allowedRubricIds.has(id)),
+            )
+            : scoreSubmission(story, submission.draft);
+        const feedback = typeof semantic?.feedback === 'string' && semantic.feedback.trim()
+          ? semantic.feedback.trim().slice(0, 80)
+          : undefined;
+        const contradictionPenalty = semantic?.contradictionPenalty && semantic.contradictionPenalty > 0
+          ? semantic.contradictionPenalty
+          : 0;
+        const contradictionNote = contradictionPenalty > 0 && semantic?.contradictionNote?.trim()
+          ? semantic.contradictionNote.trim().slice(0, 60)
+          : undefined;
+        const contentScore = base.score;
+        const submitCount = Math.max(1, submission.submitCount ?? 1);
+        const hintsUsedAtSubmit = typeof submission.hintsUsedAtSubmit === 'number'
+          ? submission.hintsUsedAtSubmit
+          : hintCount;
+        const questionsAtSubmit = submission.questionsAtSubmit;
+        const precisionScore = precisionForAttempts(submitCount, hintsUsedAtSubmit);
+        const earlyBonus = (
+          lockedPlayers.length >= 2
+          && submitCount === 1
+          && contradictionPenalty === 0
+          && base.reverse >= 0.5
+          && typeof questionsAtSubmit === 'number'
+          && maxQuestionsAtSubmit - questionsAtSubmit >= 3
+        )
+          ? 4
+          : 0;
+        const finalScore = computeFinalScore({
+          contentScore,
+          contradictionPenalty,
+          precisionScore,
+          earlyBonus,
+        });
+        return {
+          playerId: player.id,
+          status: submission.status,
+          draft: { ...submission.draft },
+          score: finalScore,
+          contentScore,
+          ...(contradictionPenalty > 0 ? { contradictionPenalty } : {}),
+          ...(contradictionNote ? { contradictionNote } : {}),
+          ...(earlyBonus > 0 ? { earlyBonus } : {}),
+          precisionScore,
+          submitCount,
+          hintsUsedAtSubmit,
+          ...(typeof questionsAtSubmit === 'number' ? { questionsAtSubmit } : {}),
+          coreCausal: base.coreCausal,
+          reverse: base.reverse,
+          eligible: finalScore > 0,
+          ...(feedback ? { feedback } : {}),
+          ...(contribution ? { contribution } : {}),
+          items: base.items.map((item) => ({
+            id: item.id,
+            kind: item.kind,
+            core: item.core,
+            reverse: item.reverse,
+            weight: item.weight,
+            matched: item.matched,
+            matchStatus: item.matchStatus,
+            earnedWeight: item.earnedWeight,
+            label: item.label,
+          })),
+        };
+      }
+      return {
+        playerId: player.id,
+        status: submission.status,
+        draft: null,
+        score: 0,
+        contentScore: 0,
+        precisionScore: 0,
+        submitCount: 0,
+        coreCausal: 0,
+        reverse: 0,
+        eligible: false,
+        ...(contribution ? { contribution } : {}),
+        items: story.rubric.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          core: item.core,
+          reverse: item.reverse,
+          weight: item.weight,
+          matched: false,
+          matchStatus: 'miss' as const,
+          earnedWeight: 0,
+          label: rubricItemLabel(story, item),
+        })),
+      };
+    });
+    const sortedRows = rankRows(rows);
+    const ranked = sortedRows.filter((row) => row.eligible);
+    const best = ranked[0];
+    const winnerIds = best
+      ? ranked
+        .filter((row) => (
+          row.score === best.score
+          && row.coreCausal === best.coreCausal
+          && row.reverse === best.reverse
+          && (row.submitCount ?? 1) === (best.submitCount ?? 1)
+          && (row.questionsAtSubmit ?? Number.MAX_SAFE_INTEGER) === (best.questionsAtSubmit ?? Number.MAX_SAFE_INTEGER)
+        ))
+        .map((row) => row.playerId)
+      : [];
+    for (const winnerId of winnerIds) room.roomScores[winnerId] = (room.roomScores[winnerId] ?? 0) + 1;
+    const publicPlayers = room.players.map(playerView);
+    const awards = buildRoundAwards({
+      rows: sortedRows,
+      winnerIds,
+      contributions,
+      players: publicPlayers,
+    });
+    const roundSummary = buildFallbackRoundSummary({
+      rows: sortedRows,
+      winnerIds,
+      totalQuestions,
+      hintCount,
+      players: publicPlayers,
+    });
+    room.result = {
+      stage: 'scores',
+      intro: story.intro,
+      answer: story.answer,
+      path: story.path,
+      rows: sortedRows,
+      winnerIds,
+      rubricVersion: story.rubricVersion,
+      hintCount,
+      totalQuestions,
+      roundSummary,
+      awards,
+      keyMoments,
+    };
+    room.revealRequest = null;
+    room.hintRequest = null;
+    room.phase = 'result';
+    this.touch(room);
+  }
+
   reveal(
     playerId: string,
     commandId?: string,
@@ -1190,6 +1634,7 @@ export class RoomService {
       if (options?.connectionId) this.assertConnectionOwner(playerId, options.connectionId);
       this.assertCanReveal(room, playerId);
       assertDomain(room.phase === 'game' && room.lockedStory, 'GAME_ONLY', '当前不能揭晓结果');
+      assertDomain(room.revealRequest?.status !== 'revealing', 'REVEAL_IN_PROGRESS', '正在评分并揭晓真相，请稍候');
       if (options?.expectedRoundId !== undefined && (room.roundId ?? null) !== options.expectedRoundId) {
         throw new DomainError('ROUND_CHANGED', '当前轮次已变更，请刷新');
       }
@@ -1199,177 +1644,12 @@ export class RoomService {
       ) {
         throw new DomainError('SUBMISSIONS_CHANGED', '有成员刚更新了答案，请再次点击揭晓真相');
       }
-      const online = this.onlinePlayers(room);
-      assertDomain(online.every((player) => ['locked', 'skip'].includes(room.submissions[player.id]?.status ?? 'draft')), 'SUBMISSIONS_PENDING', '仍有在线玩家没有锁定提交或选择不提交');
-      for (const player of room.players) {
-        const submission = room.submissions[player.id];
-        if (submission && !['locked', 'skip'].includes(submission.status)) submission.status = 'missing';
-      }
-      const story = room.lockedStory as StoryDefinition;
-      const allowedRubricIds = new Set(story.rubric.map((item) => item.id));
-      const hintCount = room.timeline.filter((event) => event.type === 'hint').length;
-      const { contributions, keyMoments, totalQuestions } = analyzeRoundProcess(room);
-
-      const lockedPlayers = room.players.filter((player) => room.submissions[player.id]?.status === 'locked');
-      const maxQuestionsAtSubmit = lockedPlayers.reduce(
-        (max, player) => Math.max(max, room.submissions[player.id]?.questionsAtSubmit ?? 0),
-        0,
+      assertDomain(
+        this.canHostRevealRoom(room),
+        'SUBMISSIONS_PENDING',
+        '已提交答案人数未超过半数，且仍有在线玩家未完成提交或跳过',
       );
-
-      const rows: ResultRow[] = room.players.slice().sort((a, b) => a.seat - b.seat).map((player) => {
-        const submission = room.submissions[player.id];
-        assertDomain(submission, 'SUBMISSION_NOT_FOUND', '提交状态不完整');
-        const contribution = contributions[player.id];
-        if (submission.status === 'locked') {
-          const semantic = semanticEvaluations?.[player.id];
-          const hasItemStatuses = Boolean(semantic?.itemStatuses && Object.keys(semantic.itemStatuses).length > 0);
-          const hasValidSemantic = Boolean(semantic && (hasItemStatuses || Array.isArray(semantic.matchedIds)));
-          const base = hasItemStatuses
-            ? scoreFromItemStatuses(
-              story,
-              Object.fromEntries(
-                Object.entries(semantic!.itemStatuses!).filter(([id]) => allowedRubricIds.has(id)),
-              ),
-            )
-            : hasValidSemantic
-              ? scoreFromMatchedIds(
-                story,
-                semantic!.matchedIds.filter((id) => allowedRubricIds.has(id)),
-              )
-              : scoreSubmission(story, submission.draft);
-          const feedback = typeof semantic?.feedback === 'string' && semantic.feedback.trim()
-            ? semantic.feedback.trim().slice(0, 80)
-            : undefined;
-          const contradictionPenalty = semantic?.contradictionPenalty && semantic.contradictionPenalty > 0
-            ? semantic.contradictionPenalty
-            : 0;
-          const contradictionNote = contradictionPenalty > 0 && semantic?.contradictionNote?.trim()
-            ? semantic.contradictionNote.trim().slice(0, 60)
-            : undefined;
-          const contentScore = base.score;
-          const submitCount = Math.max(1, submission.submitCount ?? 1);
-          const hintsUsedAtSubmit = typeof submission.hintsUsedAtSubmit === 'number'
-            ? submission.hintsUsedAtSubmit
-            : hintCount;
-          const questionsAtSubmit = submission.questionsAtSubmit;
-          const precisionScore = precisionForAttempts(submitCount, hintsUsedAtSubmit);
-          const earlyBonus = (
-            lockedPlayers.length >= 2
-            && submitCount === 1
-            && contradictionPenalty === 0
-            && base.reverse >= 0.5
-            && typeof questionsAtSubmit === 'number'
-            && maxQuestionsAtSubmit - questionsAtSubmit >= 3
-          )
-            ? 4
-            : 0;
-          const finalScore = computeFinalScore({
-            contentScore,
-            contradictionPenalty,
-            precisionScore,
-            earlyBonus,
-          });
-          return {
-            playerId: player.id,
-            status: submission.status,
-            draft: { ...submission.draft },
-            score: finalScore,
-            contentScore,
-            ...(contradictionPenalty > 0 ? { contradictionPenalty } : {}),
-            ...(contradictionNote ? { contradictionNote } : {}),
-            ...(earlyBonus > 0 ? { earlyBonus } : {}),
-            precisionScore,
-            submitCount,
-            hintsUsedAtSubmit,
-            ...(typeof questionsAtSubmit === 'number' ? { questionsAtSubmit } : {}),
-            coreCausal: base.coreCausal,
-            reverse: base.reverse,
-            eligible: finalScore > 0,
-            ...(feedback ? { feedback } : {}),
-            ...(contribution ? { contribution } : {}),
-            items: base.items.map((item) => ({
-              id: item.id,
-              kind: item.kind,
-              core: item.core,
-              reverse: item.reverse,
-              weight: item.weight,
-              matched: item.matched,
-              matchStatus: item.matchStatus,
-              earnedWeight: item.earnedWeight,
-              label: item.label,
-            })),
-          };
-        }
-        return {
-          playerId: player.id,
-          status: submission.status,
-          draft: null,
-          score: 0,
-          contentScore: 0,
-          precisionScore: 0,
-          submitCount: 0,
-          coreCausal: 0,
-          reverse: 0,
-          eligible: false,
-          ...(contribution ? { contribution } : {}),
-          items: story.rubric.map((item) => ({
-            id: item.id,
-            kind: item.kind,
-            core: item.core,
-            reverse: item.reverse,
-            weight: item.weight,
-            matched: false,
-            matchStatus: 'miss' as const,
-            earnedWeight: 0,
-            label: rubricItemLabel(story, item),
-          })),
-        };
-      });
-      const sortedRows = rankRows(rows);
-      const ranked = sortedRows.filter((row) => row.eligible);
-      const best = ranked[0];
-      const winnerIds = best
-        ? ranked
-          .filter((row) => (
-            row.score === best.score
-            && row.coreCausal === best.coreCausal
-            && row.reverse === best.reverse
-            && (row.submitCount ?? 1) === (best.submitCount ?? 1)
-            && (row.questionsAtSubmit ?? Number.MAX_SAFE_INTEGER) === (best.questionsAtSubmit ?? Number.MAX_SAFE_INTEGER)
-          ))
-          .map((row) => row.playerId)
-        : [];
-      for (const winnerId of winnerIds) room.roomScores[winnerId] = (room.roomScores[winnerId] ?? 0) + 1;
-      const publicPlayers = room.players.map(playerView);
-      const awards = buildRoundAwards({
-        rows: sortedRows,
-        winnerIds,
-        contributions,
-        players: publicPlayers,
-      });
-      const roundSummary = buildFallbackRoundSummary({
-        rows: sortedRows,
-        winnerIds,
-        totalQuestions,
-        hintCount,
-        players: publicPlayers,
-      });
-      room.result = {
-        stage: 'scores',
-        intro: story.intro,
-        answer: story.answer,
-        path: story.path,
-        rows: sortedRows,
-        winnerIds,
-        rubricVersion: story.rubricVersion,
-        hintCount,
-        totalQuestions,
-        roundSummary,
-        awards,
-        keyMoments,
-      };
-      room.phase = 'result';
-      this.touch(room);
+      this.finalizeReveal(room, semanticEvaluations);
     });
   }
 
@@ -1408,6 +1688,7 @@ export class RoomService {
       room.guideStates = {};
       room.validAnswerCount = 0;
       room.hintRequest = null;
+      room.revealRequest = null;
       room.players.forEach((player) => { player.ready = true; });
       this.system(room, '已开启新一轮会话。');
     });
@@ -1469,13 +1750,15 @@ export class RoomService {
       } : {}),
     } : null;
     const normalizedHintRequest = room.hintRequest ? this.normalizeHintRequest(room.hintRequest) : null;
+    const normalizedRevealRequest = room.revealRequest ? this.normalizeRevealRequest(room.revealRequest) : null;
     return {
       code: room.code, phase: room.phase, lobbyStage: room.lobbyStage, meId: player.id,
       players: room.players.map(playerView), stories: STORIES.map(publicStory),
       candidates: room.candidates.map((candidate) => ({ storyId: candidate.storyId, nominatorIds: [...candidate.nominatorIds] })),
       votes: { ...room.votes }, lockedStory: room.lockedStory ? publicStory(room.lockedStory) : null,
       roundId: room.roundId ?? null,
-      timeline: room.timeline.map((event) => ({ ...event })), clues: room.clues.map((clue) => ({ ...clue })),
+      timeline: room.timeline.map((event) => ({ ...event })),
+      clues: room.clues.map((clue) => ({ ...clue, pinnedBy: [...(clue.pinnedBy ?? [])] })),
       submissions, mySubmission, result, roomScores: { ...room.roomScores }, playedStoryIds: [...room.playedStoryIds], hostMode: this.hostMode,
       hintRequest: normalizedHintRequest ? {
         level: normalizedHintRequest.level,
@@ -1485,6 +1768,13 @@ export class RoomService {
         requiredVotes: this.hintRequiredVotes(room),
         focus: normalizedHintRequest.focus,
         status: normalizedHintRequest.status,
+      } : null,
+      revealRequest: normalizedRevealRequest ? {
+        requesterId: normalizedRevealRequest.requesterId,
+        confirmedIds: [...normalizedRevealRequest.confirmedIds],
+        rejectedIds: [...normalizedRevealRequest.rejectedIds],
+        requiredVotes: this.revealRequiredCount(room),
+        status: normalizedRevealRequest.status,
       } : null,
       seq: room.seq,
     };
